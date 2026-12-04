@@ -73,10 +73,14 @@ metadata:
   labels:
     app: s3
 spec:
-  type: ClusterIP
+  # NodePort e não ClusterIP: o PUT assinado vai do NAVEGADOR direto ao storage, e o
+  # navegador está fora do cluster. Só ClusterIP e o fluxo principal não roda aqui —
+  # a API assinaria uma URL para um host inalcançável.
+  type: NodePort
   selector:
     app: s3
   ports:
     - name: http
       port: 9090
       targetPort: http
+      nodePort: 30090
