@@ -32,15 +32,22 @@ printf '%s' "${POSTGRES_PASSWORD}" > "${workdir}/postgres-password"
 printf '%s' "${RABBITMQ_USER}"     > "${workdir}/rabbitmq-user"
 printf '%s' "${RABBITMQ_PASSWORD}" > "${workdir}/rabbitmq-password"
 
+# Sob Git Bash no Windows o `kubectl` é binário nativo e NÃO resolve o `/tmp/...` que o
+# `mktemp` devolve: falha com "The system cannot find the path specified". `cygpath -w`
+# traduz; em Linux a função é identidade e nada muda.
+host_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+
 # `create --dry-run=client -o yaml | apply -f -` em vez de `create` direto: `create` falha
 # com AlreadyExists na segunda execução, e o script precisa ser reexecutável.
 kubectl create secret generic "${SECRET_NAME}" \
   --namespace "${NAMESPACE}" \
-  --from-file="${workdir}/postgres-db" \
-  --from-file="${workdir}/postgres-user" \
-  --from-file="${workdir}/postgres-password" \
-  --from-file="${workdir}/rabbitmq-user" \
-  --from-file="${workdir}/rabbitmq-password" \
+  --from-file="postgres-db=$(host_path "${workdir}/postgres-db")" \
+  --from-file="postgres-user=$(host_path "${workdir}/postgres-user")" \
+  --from-file="postgres-password=$(host_path "${workdir}/postgres-password")" \
+  --from-file="rabbitmq-user=$(host_path "${workdir}/rabbitmq-user")" \
+  --from-file="rabbitmq-password=$(host_path "${workdir}/rabbitmq-password")" \
   --dry-run=client -o yaml | kubectl apply -f -
 
 echo "Secret ${SECRET_NAME} pronto no namespace ${NAMESPACE}."
