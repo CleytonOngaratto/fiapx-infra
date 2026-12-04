@@ -1,0 +1,144 @@
+# Local vs. produção — o que muda, por que muda, e onde está provado
+
+O ambiente oficial desta entrega é um **Kubernetes local** (minikube, 4608 Mi, 4 CPUs) rodando num
+notebook. Este documento existe porque essa é a escolha mais fácil de atacar, e a defesa honesta não é
+fingir que local e produção são a mesma coisa — é **dizer exatamente onde diferem, por que a diferença
+é aceitável aqui, e o que mudaria numa conta AWS real**.
+
+Cada linha aponta para o arquivo que a prova. Onde a diferença foi **medida**, a medição está citada;
+onde é projeto e ainda não existe, está escrito **(previsto)** — não há linha que finja estar pronta.
+
+Convenção das colunas: `Tema | No ambiente local | Por que aqui | Numa conta AWS real | Onde está`.
+
+---
+
+## 1. Armazenamento de objetos — a diferença que mais importa
+
+| Tema | No ambiente local | Por que aqui | Numa conta AWS real | Onde está |
+|---|---|---|---|---|
+| Servidor S3 | **Adobe S3Mock** na porta 9090 | MinIO e LocalStack saíram do alcance anônimo em 2026 (MinIO fechou Docker Hub e quay.io; LocalStack `:latest` virou edição licenciada e sai com código 55 sem token). S3Mock é o que resta que sobe sem credencial | S3 | `dev/docker-compose.yaml`, `k8s/s3mock.yaml` |
+| Persistência do mock | volume em **`/s3mockroot`**, variáveis `COM_ADOBE_TESTING_S3MOCK_STORE_*` | o S3Mock **ignora em silêncio** qualquer outro nome de variável e cai num diretório temporário; o caminho tem de ser esse porque é pré-criado e pertence ao usuário não-root `cnb` | não se aplica | `k8s/s3mock.yaml` (comentário no manifesto) |
+| **Validação de assinatura** | **NÃO existe** | o S3Mock aceita qualquer assinatura | **valida**: `Content-Type` diferente do assinado → `403 SignatureDoesNotMatch` — **medido 2026-12-03** | `PROGRESS-FASE5.md`, spike 6 |
+| **Expiração da URL** | **NÃO existe** | idem | **valida**: URL de 60 s usada 125 s depois → `403 AccessDenied` *"Request has expired"*, com `<Expires>` e `<ServerTime>` no corpo — **medido 2026-12-03** | idem |
+| **CORS do bucket** | **não implementado** (`put-bucket-cors` não existe no mock) | idem | **aplicado e discriminante**: preflight de `localhost:8090` → `200`; de `evil.example` → **`403`** — **medido 2026-12-03** | idem |
+| Endpoint e estilo de caminho | `path-style`, endpoint explícito | o mock não resolve DNS virtual-host | virtual-host, endpoint padrão da região | `video-api/src/main/resources/application.properties`, perfil `%s3real` |
+
+**É aqui que mora o ponto mais importante deste documento.** As três linhas marcadas acima são
+exatamente aquilo que o ambiente local **não consegue pegar** — um bug nelas passaria verde em toda a
+suíte e só apareceria em produção. Por isso elas não ficaram como hipótese: o **spike 6** levou o
+**mesmo adapter**, trocando só o perfil Quarkus, contra o S3 de verdade, e **fechou com o clique de um
+navegador real** (Chrome 158) em 2026-12-04:
+
+```
+POST /videos         OK   host da URL assinada: fiapx-spike6-590184000494.s3.us-east-1.amazonaws.com
+PUT na URL assinada  OK   HTTP 200 · ETag "793c5a9c2df78b1a880a8b3c84a7795b" · bytes 1934296
+POST /complete       OK   "status": "RECEIVED"
+Console do DevTools: No issues
+```
+
+Nenhuma linha de código mudou entre os dois ambientes — só `-Dquarkus.profile=s3real`. **Essa é a
+tese deste documento se provando**, e é o argumento mais forte que temos de que o local não está
+escondendo nada no caminho principal.
+
+---
+
+## 2. Credenciais e identidade
+
+| Tema | No ambiente local | Por que aqui | Numa conta AWS real | Onde está |
+|---|---|---|---|---|
+| Credencial do S3 | chave estática `test/test` em Secret | o mock não confere nada | **IRSA** — o pod assume uma role, sem chave guardada | `charts/video-api/templates/secret.yaml` |
+| **O que o lab permitiu** | — | — | **IRSA é impossível no Learner Lab**: `list-open-id-connect-providers` → `[]`, e o edital diz *"You cannot create roles, except service-linked"*. O caminho do EKS cai **na mesma forma de credencial do local** | `PLAN-FASE5.md` §5.9 |
+| Validade da credencial | não expira | — | no lab é **temporária**: morre com a sessão. Medido 2026-12-04: na sessão nova a chave é outra | `PLAN-FASE5.md` §5.9 |
+| Segredos no repositório | **nenhum** — Secret criado por script, a partir do ambiente | senha em git é senha vazada; `kind: Secret` é base64, não cifra | Secrets Manager ou Parameter Store, com rotação | `scripts/create-platform-secret.sh` |
+
+**Trade-off declarado, não escondido:** usar chave estática para o S3 é o que o lab permite, **não é o
+certo**. Em conta real isso vira IRSA. Curiosamente o `local-vs-producao` fica *mais* parecido por um
+motivo ruim — a limitação do lab, não uma decisão de arquitetura. Dizer isso é mais honesto do que
+exibir a semelhança como virtude.
+
+Vale o contraste com a CI, onde o caminho certo **foi** tomado: o SonarCloud autentica por
+`secretless analysis` (OIDC), com token efêmero de 30 min por run e **nada guardado em repo algum**.
+Mesma ideia — credencial curta e federada em vez de chave estática — disponível ali e negada aqui.
+
+---
+
+## 3. Plataforma de dados e mensageria
+
+| Tema | No ambiente local | Por que aqui | Numa conta AWS real | Onde está |
+|---|---|---|---|---|
+| Banco | PostgreSQL 17 em container, 1 réplica, PVC `ReadWriteOnce` | cabe no orçamento de memória; o dado é recriável | **RDS Multi-AZ**, backup automático, read replica | `k8s/postgres.yaml` |
+| Porta do banco no host | **5433**, não 5432 | esta máquina tem um PostgreSQL 16 local como serviço automático na 5432. O modo de falha ruim não é o container não subir — é a aplicação **conectar no banco errado em silêncio** | irrelevante | `dev/docker-compose.yaml` (comentário) |
+| Estratégia de rollout do banco | `Recreate` | o PVC é `ReadWriteOnce`: com `RollingUpdate` o pod novo fica `Pending` esperando o volume que o antigo ainda segura | gerenciado pelo RDS | `k8s/postgres.yaml` |
+| Fila | RabbitMQ 4 em container | — | **Amazon MQ** ou RabbitMQ gerenciado; o protocolo não muda | `k8s/rabbitmq.yaml` |
+| Limite de memória da fila | watermark **absoluto** (`400MiB`) em `rabbitmq.conf` | o padrão é `0,4 × limite do container` — num limite de 512 Mi a marca cairia em ~205 Mi e ligaria **flow control nos publishers no meio da demo**. E a imagem 4.x **recusa subir** com `RABBITMQ_VM_MEMORY_HIGH_WATERMARK` no ambiente (`deprecated environment variables detected`, exit 1) | dimensionado pela instância | `k8s/rabbitmq.yaml` (ConfigMap) |
+| Cache | Redis em container, **sem persistência** (`--save ""`) | o único dado é progresso de processamento, efêmero e com TTL; o status no Postgres é o autoritativo | **ElastiCache** | `k8s/redis.yaml` |
+| E-mail | **Mailpit** (captura, não entrega) | ninguém quer e-mail real saindo de uma demo | **SES**, com domínio verificado e tratamento de bounce | `k8s/mailpit.yaml`, `notifier/src/main/resources/application.properties` |
+
+**Um banco, um dono.** Só a `video-api` tem datasource; `video-processor` e `notifier` **não têm
+banco nenhum** e só conversam por mensagem. A regra *"nenhum serviço acessa o banco de outro"* não
+depende de disciplina aqui — ela é estrutural.
+
+---
+
+## 4. Cluster, entrega e escala
+
+| Tema | No ambiente local | Por que aqui | Numa conta AWS real | Onde está |
+|---|---|---|---|---|
+| Cluster | minikube, 1 nó, 4608 Mi / 4 CPUs | é o ambiente oficial da entrega (G2); EKS é bônus descartável | **EKS** com node group gerenciado e múltiplas AZs | `PLAN-FASE5.md` §7.4 |
+| Volumes | storage class padrão do minikube (disco do nó) | — | **EBS gp3** via CSI, com snapshot | `k8s/*.yaml` |
+| Registro de imagens | GHCR | grátis e **não depende de sessão do lab** | **ECR** | `PLAN-FASE5.md` §9.1 |
+| Escala do worker | **KEDA** pela profundidade da fila **(previsto — B2)** | a métrica certa para trabalho assíncrono é o backlog, não a CPU do worker | KEDA também, ou HPA com métrica externa | `charts/video-processor/` |
+| HPA de memória | **não existe, em nenhum serviço** | a catraca do scale-down trava o worker escalado: memória não cai quando o trabalho acaba, e o pod nunca volta | mesma regra | `charts/video-api/templates/hpa.yaml` |
+| KEDA + HPA manual | **não convivem** no mesmo Deployment | por isso o chart do `video-processor` **deliberadamente não tem `hpa.yaml`** | mesma regra | `charts/video-processor/` |
+| Validação de manifesto na CI | **kubeconform** v0.8.0 | `kubectl apply --dry-run=client` **não valida sem cluster** — ele ainda contacta o API server para resolver os kinds | igual | `.github/workflows/ci.yml` |
+| TLS / entrada | `NodePort` + `/etc/hosts` **(previsto)** | certificado de verdade exige DNS que o notebook não tem | **ALB Ingress + ACM**, DNS no Route 53 | `charts/fiapx-web/` |
+
+---
+
+## 5. CORS — duas superfícies, não uma
+
+Esta seção tem nome próprio porque é onde se erra, e o erro **não aparece no log do servidor**.
+
+| Superfície | Quem libera | O que quebra se faltar | Onde está |
+|---|---|---|---|
+| **(1) Da API** | `quarkus.http.cors.*` na `video-api` | a SPA roda noutra origem; sem isso o `POST /videos` morre em `Failed to fetch` | `video-api/.../application.properties` |
+| **(2) Do bucket** | `put-bucket-cors` no S3 | o `PUT` assinado do navegador morre; e **o erro só aparece no console do navegador** | aplicado por script no spike 6; `.handoff/SPIKE6-RUNBOOK.md` |
+
+Liberar só uma falha. E como o S3Mock **não implementa `put-bucket-cors`**, o ambiente local nem
+sequer tem a superfície (2) — é possível ter tudo verde localmente e quebrar no primeiro upload real.
+Foi exatamente para fechar esse buraco que o spike 6 existiu, e o `No issues` no console do DevTools é
+a prova de que as duas estão certas.
+
+Detalhe que custa caro quando esquecido: o `ExposeHeaders: ETag` no bucket. Sem ele o `PUT` funciona,
+mas o JavaScript lê `null` no ETag — o upload "deu certo" e a aplicação não consegue confirmar.
+Medido no spike 6: o ETag que o navegador leu é **idêntico** ao que o `head-object` devolve.
+
+---
+
+## 6. Relógio — a diferença que ninguém lembra de listar
+
+| Tema | No ambiente local | Por que importa | Numa conta AWS real | Onde está |
+|---|---|---|---|---|
+| Skew do relógio | **~6 s adiantado** em relação ao S3, medido 2026-12-04 por dois caminhos concordantes | **quem assina a URL define o `X-Amz-Date`**: relógio adiantado entrega URL que vive **mais** do que o pedido; relógio atrasado além do TTL entrega URL **já nascida expirada**, que na demo lê como "upload quebrado" | nós de produção sincronizam por NTP; o skew tende a zero | `PROGRESS-FASE5.md`, spike 6 |
+| Mitigação | `fiapx.s3.upload-ttl-seconds=900` | 15 min absorvem ~6 s de skew com folga grande | mesmo valor serve | `video-api/.../application.properties` |
+
+Instrumento que vale guardar: o **corpo do `403`** do S3 traz `<Expires>` e `<ServerTime>`. É a forma
+mais limpa de medir skew contra a AWS — vem do próprio serviço, sem round-trip de uma chamada extra.
+
+E a armadilha de medição, registrada porque me custou uma conclusão errada: **não se mede expiração
+com margem menor que o skew.** Um teste de TTL 5 s com 8 s de espera me fez escrever *"o S3 não valida
+expiração"* — falso. Refeito com margem grande, o `403` apareceu certinho.
+
+---
+
+## 7. O que este documento não promete
+
+- **Não há teste de carga real.** Os números de memória e de tempo do ffmpeg saem dos spikes 3 e 4, num
+  notebook, com o gravador de tela disputando CPU. Servem para dimensionar a demo, **não** para
+  prometer throughput de produção.
+- **Não há alta disponibilidade do banco nem da fila.** Uma réplica de cada. Em produção isso é
+  Multi-AZ; aqui é uma escolha consciente de orçamento de memória, não um descuido.
+- **O EKS é bônus descartável**, com portão duro, e **não é o ambiente avaliado**. O control plane
+  cobra ~US$ 2,40/dia **mesmo parado**, então a regra é `apply` e `destroy` na mesma sessão.
+- **Linhas marcadas `(previsto)` não existem ainda.** Estão no plano com bloco e data; não são
+  implementação disfarçada de documentação.
