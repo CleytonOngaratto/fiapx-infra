@@ -8,11 +8,13 @@ set -uo pipefail
 
 ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 NS="${NS:-default}"
-MK_IP="${MK_IP:-192.168.49.2}"
+SPA_PORT="${SPA_PORT:-8081}"
+S3_PORT="${S3_PORT:-9090}"
 OWNER="${OWNER:-rm368677}"
 DRAIN_CLIPS="${DRAIN_CLIPS:-10}"
 CLIPS_DIR="${CLIPS_DIR:-$ROOT/demo-clips}"
 LOAD_IMAGES="${LOAD_IMAGES:-fiapx/web:dev}"
+RUN_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 LOG="${LOG:-$ROOT/.b1-cluster-run-$(date +%Y%m%d-%H%M%S).log}"
 
 HELM="${HELM:-}"
@@ -38,6 +40,33 @@ fail()    { FAILURES=$((FAILURES + 1)); log "FALHOU: $*"; }
 host_path() {
   if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
 }
+
+# O driver docker no Windows NAO entrega NodePort ao host: medido 2026-12-04, a tabela de
+# rotas do Windows nao tem 192.168.49.0/24, entao o pacote sai pelo gateway padrao e morre
+# em timeout - que parece servico fora do ar e e falta de rota. O tunel do port-forward e o
+# caminho que funciona aqui, e de quebra deixa o publicEndpoint independente de maquina.
+# Ele NAO balanceia (fixa num pod), o que o desqualifica para teste de indisponibilidade.
+PF_PIDS=()
+start_port_forward() {
+  local svc="$1" lport="$2" rport="$3"
+  kubectl port-forward -n "$NS" "svc/$svc" "$lport:$rport" >/dev/null 2>&1 &
+  PF_PIDS+=("$!")
+  local i
+  for i in $(seq 1 30); do
+    if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$lport/"; then
+      log "  tunel aberto: 127.0.0.1:$lport -> $svc:$rport"
+      return 0
+    fi
+    sleep 1
+  done
+  fail "o tunel nao abriu para $svc em 127.0.0.1:$lport"
+  return 1
+}
+stop_port_forwards() {
+  local pid
+  for pid in "${PF_PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
+}
+trap stop_port_forwards EXIT
 
 host_mem() {
   powershell.exe -NoProfile -Command '$o=Get-CimInstance Win32_OperatingSystem; "{0} MB livres de {1} MB; commit {2} MB" -f [math]::Round($o.FreePhysicalMemory/1024),[math]::Round($o.TotalVisibleMemorySize/1024),[math]::Round(($o.TotalVirtualMemorySize-$o.FreeVirtualMemory)/1024)' 2>/dev/null | tr -d '\r'
@@ -127,14 +156,16 @@ helm_install() {
 }
 
 helm_install video-api "$ROOT/fiapx-services/charts/video-api" \
-  --set "storage.publicEndpoint=http://$MK_IP:30090"
+  --set "storage.publicEndpoint=http://127.0.0.1:$S3_PORT"
 helm_install video-processor "$ROOT/fiapx-services/charts/video-processor"
 helm_install notifier "$ROOT/fiapx-services/charts/notifier"
 helm_install fiapx-web "$ROOT/fiapx-web/charts/fiapx-web"
 
 log "nada ficou Pending?"
 kubectl get pods -n "$NS" --field-selector=status.phase=Pending -o wide 2>/dev/null | head
-kubectl get events -n "$NS" --sort-by=.lastTimestamp 2>/dev/null | grep -iE "insufficient|failedschedul" | tail -5
+# Eventos SO DESTA rodada: `kubectl get events` devolve o historico, e um FailedScheduling
+# de dias atras faz parecer que a instalacao de agora falhou quando ela passou.
+kubectl get events -n "$NS" -o json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const t=process.argv[1];const h=(JSON.parse(s).items||[]).filter(e=>(e.lastTimestamp||"")>=t&&/insufficient|FailedScheduling/i.test((e.reason||"")+" "+(e.message||"")));if(!h.length){console.log("  nenhum evento de escalonamento nesta rodada")}else{for(const e of h)console.log("  "+e.lastTimestamp+"  "+e.reason+"  "+e.message)}}catch(err){console.log("  (nao deu para ler os eventos)")}})' "$RUN_START"
 
 section "5. PORTAO DO B1: TABELA DE MEMORIA POR POD"
 log "esperando o metrics-server ter amostra..."
@@ -154,10 +185,17 @@ kubectl get pods -n "$NS" -o custom-columns='POD:.metadata.name,REQ_MEM:.spec.co
 echo
 echo "--- HPA (precisa de metrics-server; <unknown> aqui e defeito) ---"
 kubectl get hpa -n "$NS" 2>/dev/null || log "(nenhum HPA)"
+if kubectl get hpa -n "$NS" 2>/dev/null | grep -q '<unknown>'; then
+  log "ALVO <unknown> no HPA - a metrica nao chegou ao controlador; condicoes:"
+  kubectl describe hpa -n "$NS" 2>/dev/null | grep -iE 'ScalingActive|AbleToScale|ScalingLimited|FailedGetResourceMetric|ScalingLimited' | head -8
+fi
 log "memoria host com tudo de pe: $(host_mem)"
 
 section "6. DRENAGEM DO ACERVO (2a metade do spike 4)"
-API="http://$MK_IP:30080/api"
+log "abrindo os tuneis para o host..."
+start_port_forward fiapx-web "$SPA_PORT" 80
+start_port_forward s3 "$S3_PORT" 9090
+API="http://127.0.0.1:$SPA_PORT/api"
 log "api pelo proxy da SPA: $API"
 if ! curl -s -o /dev/null --max-time 20 -H "X-Owner-Id: $OWNER" "$API/videos"; then
   fail "a API nao responde pelo proxy da SPA; drenagem cancelada"
@@ -210,6 +248,8 @@ else
   kubectl get deploy -n "$NS" video-processor video-api -o custom-columns='DEPLOY:.metadata.name,DESEJADO:.spec.replicas,PRONTO:.status.readyReplicas'
   echo "--- top pods apos a carga ---"
   kubectl top pods -n "$NS" --sort-by=memory
+  echo "--- HPA apos a carga (aqui a metrica ja teve tempo de chegar) ---"
+  kubectl get hpa -n "$NS" 2>/dev/null
 fi
 
 section "7. EXTRA: o rollback do helm sobrevive?"
@@ -233,6 +273,7 @@ else
 fi
 
 section "8. ENCERRAR"
+stop_port_forwards
 log "parando o minikube para devolver memoria ao host..."
 minikube stop || fail "minikube stop"
 log "memoria host depois: $(host_mem)"
