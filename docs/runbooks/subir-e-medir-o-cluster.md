@@ -38,7 +38,14 @@ cd fiapx-infra/scripts && ./b1-cluster-run.sh
 ```
 
 Variáveis que valem ajustar: `DRAIN_CLIPS` (padrão 10), `MK_IP` (padrão `192.168.49.2`),
-`DRAIN_CLIPS=0` para pular a drenagem.
+`DRAIN_CLIPS=0` para pular a drenagem, e `LOAD_IMAGES` — a lista de imagens a recarregar no nó
+(padrão `fiapx/web:dev`; `LOAD_IMAGES=""` pula).
+
+**Por que `LOAD_IMAGES` existe, e por que o padrão não é vazio:** o `pullPolicy` dos charts é
+`IfNotPresent`. Uma imagem reconstruída no host **não** chega ao nó sozinha, e o kubelet usa a velha
+**sem avisar nada** — a aplicação sobe saudável servindo o artefato errado. Foi o que quase aconteceu
+com a SPA em 2026-12-04: o bundle novo chama `/api`, o antigo chamava `http://localhost:8080`, e a
+medição de drenagem teria falhado apontando para a fila.
 
 ## O que ele faz, em ordem
 
@@ -47,6 +54,7 @@ Variáveis que valem ajustar: `DRAIN_CLIPS` (padrão 10), `MK_IP` (padrão `192.
 | 1 | Sobe o cluster; registra memória do host antes e depois, e o alocável do nó |
 | 2 | Secret por arquivo + os 5 manifestos da plataforma, com `rollout status` em cada |
 | 3 | **Não confia em `Ready`**: HTTP real no S3Mock, `root folder` do log, watermark do RabbitMQ, banco do Postgres |
+| 3.5 | Recarrega no nó as imagens que mudaram no host (`LOAD_IMAGES`, padrão `fiapx/web:dev`) |
 | 4 | Os 4 charts com `--wait` e **sem `--atomic`** — rollback apagaria a evidência da falha |
 | 5 | **O portão do B1**: `kubectl top pods`, `top node`, requests/limits e o HPA |
 | 6 | Enfileira o acervo **pelo proxy da SPA** e cronometra a drenagem (2ª metade do spike 4) |
