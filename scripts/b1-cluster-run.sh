@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+# Sobe o cluster, implanta plataforma e servicos, e MEDE: tabela de memoria por pod,
+# tempo de drenagem do acervo e sobrevivencia do rollback do Helm. Roda sem ninguem
+# olhando e grava tudo num log: e desenhado para ser lancado destacado, depois que o
+# editor fechar, porque o host pagina com ele aberto.
+
+ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+NS="${NS:-default}"
+MK_IP="${MK_IP:-192.168.49.2}"
+OWNER="${OWNER:-rm368677}"
+DRAIN_CLIPS="${DRAIN_CLIPS:-10}"
+CLIPS_DIR="${CLIPS_DIR:-$ROOT/demo-clips}"
+LOG="${LOG:-$ROOT/.b1-cluster-run-$(date +%Y%m%d-%H%M%S).log}"
+
+HELM="${HELM:-}"
+if [ -z "$HELM" ]; then
+  if command -v helm >/dev/null 2>&1; then HELM="helm"
+  else HELM="$HOME/AppData/Local/Programs/helm/helm.exe"; fi
+fi
+
+TO=""
+command -v timeout >/dev/null 2>&1 && TO="timeout 900"
+
+exec > >(tee -a "$LOG") 2>&1
+
+FAILURES=0
+
+ts()      { date +%H:%M:%S; }
+log()     { echo "[$(ts)] $*"; }
+section() { echo; echo "=================================================================="; echo "== $*"; echo "=================================================================="; }
+fail()    { FAILURES=$((FAILURES + 1)); log "FALHOU: $*"; }
+
+# curl, kubectl e helm sao binarios nativos do Windows e NAO entendem o /c/Users/... que
+# o bash devolve: sem esta traducao o upload morre em "cannot find the path specified".
+host_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+
+host_mem() {
+  powershell.exe -NoProfile -Command '$o=Get-CimInstance Win32_OperatingSystem; "{0} MB livres de {1} MB; commit {2} MB" -f [math]::Round($o.FreePhysicalMemory/1024),[math]::Round($o.TotalVisibleMemorySize/1024),[math]::Round(($o.TotalVirtualMemorySize-$o.FreeVirtualMemory)/1024)' 2>/dev/null | tr -d '\r'
+}
+
+code_procs() {
+  powershell.exe -NoProfile -Command '(Get-Process Code -ErrorAction SilentlyContinue | Measure-Object).Count' 2>/dev/null | tr -d '\r'
+}
+
+json_field() {
+  node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const o=JSON.parse(s);console.log(o[process.argv[1]]??"")}catch(e){console.log("")}})' "$1"
+}
+
+section "CONTEXTO"
+log "root ......: $ROOT"
+log "log .......: $LOG"
+log "helm ......: $HELM"
+log "clipes ....: $CLIPS_DIR"
+log "memoria host antes: $(host_mem)"
+log "processos Code ...: $(code_procs)"
+
+section "1. SUBIR O CLUSTER"
+log "minikube start..."
+if $TO minikube start; then log "cluster de pe"; else fail "minikube start"; log "sem cluster nao ha o que medir; abortando"; exit 1; fi
+kubectl wait --for=condition=Ready node --all --timeout=180s || fail "no nao ficou Ready"
+log "memoria host com o cluster de pe: $(host_mem)"
+kubectl get node -o custom-columns='NO:.metadata.name,ALOCAVEL_MEM:.status.allocatable.memory,ALOCAVEL_CPU:.status.allocatable.cpu'
+
+section "2. PLATAFORMA"
+log "criando o Secret..."
+bash "$ROOT/fiapx-infra/scripts/create-platform-secret.sh" || fail "create-platform-secret.sh"
+for m in postgres rabbitmq redis s3mock mailpit; do
+  kubectl apply -n "$NS" -f "$(host_path "$ROOT/fiapx-infra/k8s/$m.yaml")" || fail "apply $m"
+done
+for d in postgres rabbitmq redis s3 mailpit; do
+  log "esperando deploy/$d..."
+  kubectl rollout status -n "$NS" "deploy/$d" --timeout=300s || fail "rollout $d"
+done
+
+section "3. CONFERIR A PLATAFORMA (nao confiar em Ready)"
+# O readiness do s3 e tcpSocket: o socket abre com a aplicacao travada, entao o pod fica
+# Ready 1/1 sem responder HTTP. O unico instrumento honesto e uma requisicao de verdade.
+log "s3 responde HTTP de dentro do proprio pod?"
+if kubectl exec -n "$NS" deploy/s3 -- wget -qO- --timeout=20 http://127.0.0.1:9090/ >/dev/null 2>&1; then
+  log "  OK: s3 respondeu"
+else
+  fail "s3 esta Ready e NAO responde HTTP (sintoma classico de host paginando)"
+  kubectl logs -n "$NS" deploy/s3 --tail=15
+fi
+log "root folder do s3 (tem de ser /s3mockroot, nao temp-dir):"
+kubectl logs -n "$NS" deploy/s3 2>/dev/null | grep -i "root folder" | tail -2
+
+log "watermark do rabbitmq (setting tem de ser IGUAL a computed to):"
+kubectl exec -n "$NS" deploy/rabbitmq -- rabbitmq-diagnostics status 2>/dev/null \
+  | grep -iE "memory high watermark|watermark|computed" | head -4
+
+log "postgres aceita conexao no banco certo?"
+kubectl exec -n "$NS" deploy/postgres -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "select current_database()"' 2>&1 | head -2
+
+section "4. SERVICOS"
+# Sem --atomic de proposito nesta primeira instalacao: --atomic faz rollback e APAGA a
+# evidencia de por que falhou. O rollback tem teste proprio na fase 7.
+helm_install() {
+  local name="$1" chart="$2"; shift 2
+  log "helm upgrade --install $name..."
+  if "$HELM" upgrade --install "$name" "$(host_path "$chart")" -n "$NS" --wait --timeout 10m "$@"; then
+    log "  OK: $name"
+  else
+    fail "helm $name"
+    kubectl get pods -n "$NS" -l "app=$name" -o wide
+    kubectl describe pods -n "$NS" -l "app=$name" 2>/dev/null | grep -iE "insufficient|failedschedul|imagepull|crashloop|reason" | head -15
+  fi
+}
+
+helm_install video-api "$ROOT/fiapx-services/charts/video-api" \
+  --set "storage.publicEndpoint=http://$MK_IP:30090"
+helm_install video-processor "$ROOT/fiapx-services/charts/video-processor"
+helm_install notifier "$ROOT/fiapx-services/charts/notifier"
+helm_install fiapx-web "$ROOT/fiapx-web/charts/fiapx-web"
+
+log "nada ficou Pending?"
+kubectl get pods -n "$NS" --field-selector=status.phase=Pending -o wide 2>/dev/null | head
+kubectl get events -n "$NS" --sort-by=.lastTimestamp 2>/dev/null | grep -iE "insufficient|failedschedul" | tail -5
+
+section "5. PORTAO DO B1: TABELA DE MEMORIA POR POD"
+log "esperando o metrics-server ter amostra..."
+for i in $(seq 1 30); do
+  if kubectl top pods -n "$NS" >/dev/null 2>&1; then log "  metrics-server respondendo (${i}x5s)"; break; fi
+  sleep 5
+done
+echo
+echo "--- kubectl top pods ---"
+kubectl top pods -n "$NS" --sort-by=memory || fail "kubectl top pods"
+echo
+echo "--- kubectl top node ---"
+kubectl top node || fail "kubectl top node"
+echo
+echo "--- requests/limits declarados ---"
+kubectl get pods -n "$NS" -o custom-columns='POD:.metadata.name,REQ_MEM:.spec.containers[*].resources.requests.memory,LIM_MEM:.spec.containers[*].resources.limits.memory,REQ_CPU:.spec.containers[*].resources.requests.cpu'
+echo
+echo "--- HPA (precisa de metrics-server; <unknown> aqui e defeito) ---"
+kubectl get hpa -n "$NS" 2>/dev/null || log "(nenhum HPA)"
+log "memoria host com tudo de pe: $(host_mem)"
+
+section "6. DRENAGEM DO ACERVO (2a metade do spike 4)"
+API="http://$MK_IP:30080/api"
+log "api pelo proxy da SPA: $API"
+if ! curl -s -o /dev/null --max-time 20 -H "X-Owner-Id: $OWNER" "$API/videos"; then
+  fail "a API nao responde pelo proxy da SPA; drenagem cancelada"
+else
+  mapfile -t FILES < <(ls "$CLIPS_DIR"/*.mp4 2>/dev/null | head -n "$DRAIN_CLIPS")
+  log "${#FILES[@]} clipes para enfileirar"
+  IDS=()
+  T_ENQ=$(date +%s)
+  for f in "${FILES[@]}"; do
+    base=$(basename "$f")
+    resp=$(curl -s --max-time 60 -X POST "$API/videos" \
+      -H 'Content-Type: application/json' -H "X-Owner-Id: $OWNER" \
+      --data "{\"filename\":\"$base\",\"contentType\":\"video/mp4\"}")
+    vid=$(printf '%s' "$resp" | json_field videoId)
+    url=$(printf '%s' "$resp" | json_field uploadUrl)
+    if [ -z "$vid" ] || [ -z "$url" ]; then fail "POST /videos de $base: $resp"; continue; fi
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 300 -X PUT "$url" \
+      -H 'Content-Type: video/mp4' --data-binary "@$(host_path "$f")")
+    if [ "$code" != "200" ]; then fail "PUT de $base devolveu $code"; continue; fi
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST "$API/videos/$vid/complete" -H "X-Owner-Id: $OWNER")
+    if [ "$code" != "202" ]; then fail "complete de $base devolveu $code"; continue; fi
+    IDS+=("$vid")
+    log "  enfileirado $base -> $vid"
+  done
+  log "enfileiramento: $(( $(date +%s)-T_ENQ ))s para ${#IDS[@]} clipes"
+
+  # Conta so os ids DESTA rodada: GET /videos devolve o historico todo do dono, e uma
+  # rodada anterior no banco faria a contagem bater antes de processar qualquer coisa.
+  IDS_CSV=$(IFS=,; printf '%s' "${IDS[*]}")
+  count_terminal() {
+    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const want=new Set(process.argv[1].split(",").filter(Boolean));const a=JSON.parse(s);console.log(a.filter(v=>want.has(v.videoId)&&(v.status==="COMPLETED"||v.status==="FAILED")).length)}catch(e){console.log(0)}})' "$IDS_CSV"
+  }
+
+  log "medindo drenagem (limite 30 min)..."
+  T_DRAIN=$(date +%s)
+  for i in $(seq 1 180); do
+    done_n=$(curl -s --max-time 30 -H "X-Owner-Id: $OWNER" "$API/videos" | count_terminal)
+    if [ "$((i % 6))" = "1" ]; then log "  t+$(( $(date +%s)-T_DRAIN ))s: $done_n/${#IDS[@]} terminais"; fi
+    if [ "${#IDS[@]}" -gt 0 ] && [ "$done_n" -ge "${#IDS[@]}" ]; then break; fi
+    sleep 10
+  done
+  echo
+  echo "########## DRENAGEM: $(( $(date +%s)-T_DRAIN ))s para ${#IDS[@]} clipes"
+  echo
+  echo "--- estado final desta rodada ---"
+  curl -s --max-time 30 -H "X-Owner-Id: $OWNER" "$API/videos" \
+    | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const want=new Set(process.argv[1].split(",").filter(Boolean));for(const v of JSON.parse(s))if(want.has(v.videoId))console.log([v.status.padEnd(16),String(v.frameCount??"-").padStart(6),v.filename].join(" "))}catch(e){console.log(s)}})' "$IDS_CSV"
+  echo
+  echo "--- replicas ao fim ---"
+  kubectl get deploy -n "$NS" video-processor video-api -o custom-columns='DEPLOY:.metadata.name,DESEJADO:.spec.replicas,PRONTO:.status.readyReplicas'
+  echo "--- top pods apos a carga ---"
+  kubectl top pods -n "$NS" --sort-by=memory
+fi
+
+section "7. EXTRA: o rollback do helm sobrevive?"
+# Imagem inexistente de proposito: --atomic tem de reverter para a revisao anterior e
+# deixar o servico de pe. Se ele deixar o Deployment quebrado, o runbook de demo nao
+# pode confiar nessa flag.
+REV_ANTES=$("$HELM" list -n "$NS" -f '^notifier$' --no-headers 2>/dev/null | awk '{print $3}')
+log "notifier na revisao ${REV_ANTES:-?}; forcando falha com tag inexistente..."
+if "$HELM" upgrade notifier "$(host_path "$ROOT/fiapx-services/charts/notifier")" -n "$NS" \
+     --set image.tag=nao-existe-de-proposito --atomic --wait --timeout 3m >/dev/null 2>&1; then
+  fail "o upgrade com imagem inexistente DEVERIA ter falhado e nao falhou"
+else
+  log "upgrade falhou como esperado; conferindo o estado depois do rollback"
+fi
+"$HELM" list -n "$NS" -f '^notifier$'
+kubectl get deploy -n "$NS" notifier -o custom-columns='DEPLOY:.metadata.name,IMAGEM:.spec.template.spec.containers[0].image,PRONTO:.status.readyReplicas'
+if kubectl rollout status -n "$NS" deploy/notifier --timeout=120s; then
+  log "VEREDITO: --atomic reverteu e o notifier ficou de pe"
+else
+  fail "VEREDITO: --atomic deixou o notifier quebrado"
+fi
+
+section "8. ENCERRAR"
+log "parando o minikube para devolver memoria ao host..."
+minikube stop || fail "minikube stop"
+log "memoria host depois: $(host_mem)"
+
+section "RESUMO"
+if [ "$FAILURES" = "0" ]; then log "TUDO VERDE"; else log "$FAILURES passo(s) falharam - procure 'FALHOU:' neste log"; fi
+log "log completo: $LOG"

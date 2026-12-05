@@ -1,0 +1,94 @@
+# Runbook — subir o cluster local e medir
+
+Sobe minikube, plataforma e os três serviços, e colhe as medições do bloco B1: memória por pod,
+tempo de drenagem do acervo e comportamento do rollback do Helm. Tudo num comando, sem ninguém
+olhando, com log em arquivo.
+
+## Pré-requisito que não é opcional: feche o editor
+
+**O host pagina com o VS Code aberto, e nenhuma métrica do Kubernetes vê isso.** Medido em
+2026-12-04, com o editor aberto (1 091 MB em 14 processos) e o cluster de pé:
+
+| Sintoma | Medição |
+|---|---|
+| Memória física livre | **328 MB** de 7 975 MB |
+| `kubectl` | caiu **duas vezes** em `net/http: TLS handshake timeout` |
+| S3Mock | `initialization completed in 320706 ms` |
+| O nó | `MemoryPressure False`, alocado 3 122 Mi/4 608 Mi — **mentindo junto** |
+
+O mesmo S3Mock, standalone e com o host folgado, sobe em **2 927 ms**. Fator ~110×.
+
+E o modo de falha é traiçoeiro: **o pod fica `Ready 1/1` e não responde HTTP.** O readiness é
+`tcpSocket`, e o socket abre com a aplicação travada. Por isso a fase 3 do script faz uma requisição
+HTTP de verdade por dentro do pod em vez de confiar no `Ready`.
+
+## Rodar
+
+Num terminal **fora do VS Code** (Windows Terminal, PowerShell):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\PROJETOS\FIAP\Entregáveis Hackaton\.b1-launch.ps1"
+```
+
+Ele espera o VS Code fechar (limite 40 min; se não fechar, **aborta sem subir o cluster**), dá 30 s
+para a memória assentar e chama o script. Se preferir sem espera, feche o editor e chame direto:
+
+```bash
+cd fiapx-infra/scripts && ./b1-cluster-run.sh
+```
+
+Variáveis que valem ajustar: `DRAIN_CLIPS` (padrão 10), `MK_IP` (padrão `192.168.49.2`),
+`DRAIN_CLIPS=0` para pular a drenagem.
+
+## O que ele faz, em ordem
+
+| Fase | O que mede ou prova |
+|---|---|
+| 1 | Sobe o cluster; registra memória do host antes e depois, e o alocável do nó |
+| 2 | Secret por arquivo + os 5 manifestos da plataforma, com `rollout status` em cada |
+| 3 | **Não confia em `Ready`**: HTTP real no S3Mock, `root folder` do log, watermark do RabbitMQ, banco do Postgres |
+| 4 | Os 4 charts com `--wait` e **sem `--atomic`** — rollback apagaria a evidência da falha |
+| 5 | **O portão do B1**: `kubectl top pods`, `top node`, requests/limits e o HPA |
+| 6 | Enfileira o acervo **pelo proxy da SPA** e cronometra a drenagem (2ª metade do spike 4) |
+| 7 | Força um upgrade com tag inexistente e verifica se `--atomic` reverteu deixando o serviço de pé |
+| 8 | Para o minikube para devolver memória ao host |
+
+A fase 6 passa por `http://<ip>:30080/api`, que é **o mesmo caminho do navegador** — então ela testa
+o proxy, o Service e a assinatura de URL de uma vez, não só a fila.
+
+## Ler o resultado
+
+Log em `.b1-cluster-run-<data>-<hora>.log` na raiz do projeto. O resumo final diz quantos passos
+falharam; procure a string `FALHOU:`. O número da drenagem sai marcado com `##########`.
+
+| Sintoma no log | Causa provável |
+|---|---|
+| `s3 esta Ready e NAO responde HTTP` | host paginando — algo pesado ficou aberto |
+| `root folder` com `<default temp-dir>` | variável do S3Mock com nome errado; os dados somem no restart |
+| watermark `computed to` ≈ 0,4 × o limite | o `rabbitmq.conf` não foi lido; publishers vão entrar em flow control na demo |
+| pods `Pending` com `Insufficient memory` | a soma dos requests passou do alocável do nó |
+| HPA com alvo `<unknown>` | `metrics-server` desligado |
+| `a API nao responde pelo proxy da SPA` | o pod da SPA subiu antes do Service `video-api` existir (ver abaixo) |
+
+## Armadilha do proxy: a ordem importa
+
+O nginx resolve o nome `video-api` **na partida** e se recusa a subir sem ele. Medido:
+
+```
+$ nginx -t                              → [emerg] host not found in upstream "video-api"
+$ nginx -t --add-host video-api:127.0.0.1 → syntax is ok
+```
+
+Por isso o script instala `video-api` **antes** de `fiapx-web`. Numa subida a frio o pod da SPA pode
+dar CrashLoop até o CoreDNS responder; o kubelet reinicia e resolve sozinho.
+
+## O que este runbook não faz
+
+- **Não publica imagem em registry.** O caminho 3 do spike 5 precisa de um token com
+  `write:packages` (o do `gh` tem só `gist, read:org, repo, workflow` — medido: `docker login` passa e
+  o push morre em `permission_denied: The token provided does not match expected scopes`), e de uma
+  decisão sobre pacote público ou `imagePullSecret`.
+- **Não prova expiração de objeto.** O S3Mock aceita e relê `put-bucket-lifecycle-configuration`, mas
+  não anota `x-amz-expiration` nem expira nada. O `410 Gone` do download se testa por estado forçado.
+- **Não testa indisponibilidade zero.** `kubectl port-forward` fixa num pod só e não serve de
+  instrumento; isso precisa de cliente **dentro** do cluster, passando pelo kube-proxy.

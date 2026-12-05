@@ -20,7 +20,8 @@ Convenção das colunas: `Tema | No ambiente local | Por que aqui | Numa conta A
 | Persistência do mock | volume em **`/s3mockroot`**, variáveis `COM_ADOBE_TESTING_S3MOCK_STORE_*` | o S3Mock **ignora em silêncio** qualquer outro nome de variável e cai num diretório temporário; o caminho tem de ser esse porque é pré-criado e pertence ao usuário não-root `cnb` | não se aplica | `k8s/s3mock.yaml` (comentário no manifesto) |
 | **Validação de assinatura** | **NÃO existe** | o S3Mock aceita qualquer assinatura | **valida**: `Content-Type` diferente do assinado → `403 SignatureDoesNotMatch` — **medido 2026-12-03** | `PROGRESS-FASE5.md`, spike 6 |
 | **Expiração da URL** | **NÃO existe** | idem | **valida**: URL de 60 s usada 125 s depois → `403 AccessDenied` *"Request has expired"*, com `<Expires>` e `<ServerTime>` no corpo — **medido 2026-12-03** | idem |
-| **CORS do bucket** | **não implementado** (`put-bucket-cors` não existe no mock) | idem | **aplicado e discriminante**: preflight de `localhost:8090` → `200`; de `evil.example` → **`403`** — **medido 2026-12-03** | idem |
+| **CORS do bucket** | **o preflight responde refletindo QUALQUER origem**; `put-bucket-cors` não existe, então não há o que configurar | o mock é curinga: aceita tudo, logo **origem errada passa verde aqui** — **medido 2026-12-04**, detalhe no §5 | **aplicado e discriminante**: preflight de `localhost:8090` → `200`; de `evil.example` → **`403`** — **medido 2026-12-03** | idem, e §5 |
+| **Retenção / ciclo de vida** | `put-bucket-lifecycle-configuration` **é aceito e relido** com a regra intacta; mas o objeto **não** ganha `x-amz-expiration` e nada expira de fato — **medido 2026-12-04** | o mock guarda a configuração e não a aplica: dá para provar que a política *está lá*, não que ela *funciona* | aplica de verdade, e o objeto responde com `x-amz-expiration` | §8.3 do PLAN |
 | Endpoint e estilo de caminho | `path-style`, endpoint explícito | o mock não resolve DNS virtual-host | virtual-host, endpoint padrão da região | `video-api/src/main/resources/application.properties`, perfil `%s3real` |
 
 **É aqui que mora o ponto mais importante deste documento.** As três linhas marcadas acima são
@@ -95,23 +96,49 @@ depende de disciplina aqui — ela é estrutural.
 
 ---
 
-## 5. CORS — duas superfícies, não uma
+## 5. CORS — quantas superfícies, e onde
 
 Esta seção tem nome próprio porque é onde se erra, e o erro **não aparece no log do servidor**.
 
+**Quantas superfícies existem depende de onde a SPA é servida**, e isso mudou em 2026-12-04, quando o
+nginx da SPA passou a repassar `/api` para o Service da API:
+
+| Ambiente | Origem da SPA | Origem da API | Superfícies de CORS |
+|---|---|---|---|
+| **Cluster (o ambiente oficial)** | `http://<ip-do-nó>:30080` | **a mesma** — proxy do nginx | **só a do bucket** |
+| Dev local (`npm run dev`) | `http://localhost:5173` | `http://localhost:8080` | **as duas** |
+
 | Superfície | Quem libera | O que quebra se faltar | Onde está |
 |---|---|---|---|
-| **(1) Da API** | `quarkus.http.cors.*` na `video-api` | a SPA roda noutra origem; sem isso o `POST /videos` morre em `Failed to fetch` | `video-api/.../application.properties` |
-| **(2) Do bucket** | `put-bucket-cors` no S3 | o `PUT` assinado do navegador morre; e **o erro só aparece no console do navegador** | aplicado por script no spike 6; `.handoff/SPIKE6-RUNBOOK.md` |
+| **(1) Da API** — *só no dev local* | `quarkus.http.cors.*` na `video-api` | no dev a SPA roda noutra origem, e sem isso o `POST /videos` morre em `Failed to fetch` | `video-api/.../application.properties`; origens em `charts/video-api/values.yaml` |
+| **(2) Do bucket** — *sempre* | `put-bucket-cors` no S3 | o `PUT` assinado do navegador morre, e **o erro só aparece no console do navegador** | aplicado por script no spike 6; `.handoff/SPIKE6-RUNBOOK.md` |
 
-Liberar só uma falha. E como o S3Mock **não implementa `put-bucket-cors`**, o ambiente local nem
-sequer tem a superfície (2) — é possível ter tudo verde localmente e quebrar no primeiro upload real.
-Foi exatamente para fechar esse buraco que o spike 6 existiu, e o `No issues` no console do DevTools é
-a prova de que as duas estão certas.
+A superfície (2) **não tem como desaparecer**: o `PUT` assinado vai do navegador **direto ao storage**,
+que é precisamente o ponto do claim check (G5). Passar o upload por proxy mataria a arquitetura.
+
+### O que o S3Mock faz com CORS — medido em 2026-12-04
+
+Isto **corrige** o que esta seção afirmava antes. O S3Mock não implementa `put-bucket-cors`, logo não
+há nada para *configurar* — mas ele **responde o preflight**, refletindo qualquer origem:
+
+```
+OPTIONS /fiapx-videos/probe.mp4   Origin: http://192.168.49.2:30080
+  → 200 · Access-Control-Allow-Origin: http://192.168.49.2:30080
+         Access-Control-Allow-Methods: PUT · Access-Control-Allow-Headers: content-type
+
+PUT     /fiapx-videos/probe.mp4   Origin: http://192.168.49.2:30080
+  → 200 · Access-Control-Allow-Origin: * · Access-Control-Expose-Headers: *
+```
+
+Então o upload do navegador **funciona** no ambiente local. Não é que a superfície (2) não exista
+aqui — é que ela é um **curinga que aceita tudo**. A consequência prática é a mesma de antes por um
+caminho diferente: **origem errada passa verde localmente**, e só o S3 real reprova (`403` para
+origem não liberada, medido 2026-11-30).
 
 Detalhe que custa caro quando esquecido: o `ExposeHeaders: ETag` no bucket. Sem ele o `PUT` funciona,
 mas o JavaScript lê `null` no ETag — o upload "deu certo" e a aplicação não consegue confirmar.
-Medido no spike 6: o ETag que o navegador leu é **idêntico** ao que o `head-object` devolve.
+Medido no spike 6: o ETag que o navegador leu é **idêntico** ao que o `head-object` devolve. No
+S3Mock isso vem de graça pelo `Expose-Headers: *` acima; no S3 real é configuração explícita.
 
 ---
 
