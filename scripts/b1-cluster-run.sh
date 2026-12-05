@@ -16,7 +16,7 @@ LOAD_IMAGES="${LOAD_IMAGES:-fiapx/web:dev}"
 LOG="${LOG:-$ROOT/.b1-cluster-run-$(date +%Y%m%d-%H%M%S).log}"
 
 HELM="${HELM:-}"
-if [ -z "$HELM" ]; then
+if [[ -z "$HELM" ]]; then
   if command -v helm >/dev/null 2>&1; then HELM="helm"
   else HELM="$HOME/AppData/Local/Programs/helm/helm.exe"; fi
 fi
@@ -173,12 +173,12 @@ else
       --data "{\"filename\":\"$base\",\"contentType\":\"video/mp4\"}")
     vid=$(printf '%s' "$resp" | json_field videoId)
     url=$(printf '%s' "$resp" | json_field uploadUrl)
-    if [ -z "$vid" ] || [ -z "$url" ]; then fail "POST /videos de $base: $resp"; continue; fi
+    if [[ -z "$vid" ]] || [[ -z "$url" ]]; then fail "POST /videos de $base: $resp"; continue; fi
     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 300 -X PUT "$url" \
       -H 'Content-Type: video/mp4' --data-binary "@$(host_path "$f")")
-    if [ "$code" != "200" ]; then fail "PUT de $base devolveu $code"; continue; fi
+    if [[ "$code" != "200" ]]; then fail "PUT de $base devolveu $code"; continue; fi
     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST "$API/videos/$vid/complete" -H "X-Owner-Id: $OWNER")
-    if [ "$code" != "202" ]; then fail "complete de $base devolveu $code"; continue; fi
+    if [[ "$code" != "202" ]]; then fail "complete de $base devolveu $code"; continue; fi
     IDS+=("$vid")
     log "  enfileirado $base -> $vid"
   done
@@ -195,8 +195,8 @@ else
   T_DRAIN=$(date +%s)
   for i in $(seq 1 180); do
     done_n=$(curl -s --max-time 30 -H "X-Owner-Id: $OWNER" "$API/videos" | count_terminal)
-    if [ "$((i % 6))" = "1" ]; then log "  t+$(( $(date +%s)-T_DRAIN ))s: $done_n/${#IDS[@]} terminais"; fi
-    if [ "${#IDS[@]}" -gt 0 ] && [ "$done_n" -ge "${#IDS[@]}" ]; then break; fi
+    if [[ "$((i % 6))" = "1" ]]; then log "  t+$(( $(date +%s)-T_DRAIN ))s: $done_n/${#IDS[@]} terminais"; fi
+    if [[ "${#IDS[@]}" -gt 0 ]] && [[ "$done_n" -ge "${#IDS[@]}" ]]; then break; fi
     sleep 10
   done
   echo
@@ -238,5 +238,5 @@ minikube stop || fail "minikube stop"
 log "memoria host depois: $(host_mem)"
 
 section "RESUMO"
-if [ "$FAILURES" = "0" ]; then log "TUDO VERDE"; else log "$FAILURES passo(s) falharam - procure 'FALHOU:' neste log"; fi
+if [[ "$FAILURES" = "0" ]]; then log "TUDO VERDE"; else log "$FAILURES passo(s) falharam - procure 'FALHOU:' neste log"; fi
 log "log completo: $LOG"
