@@ -37,7 +37,7 @@ para a memória assentar e chama o script. Se preferir sem espera, feche o edito
 cd fiapx-infra/scripts && ./b1-cluster-run.sh
 ```
 
-Variáveis que valem ajustar: `DRAIN_CLIPS` (padrão 10), `MK_IP` (padrão `192.168.49.2`),
+Variáveis que valem ajustar: `DRAIN_CLIPS` (padrão 10), `SPA_PORT` (8081), `S3_PORT` (9090),
 `DRAIN_CLIPS=0` para pular a drenagem, e `LOAD_IMAGES` — a lista de imagens a recarregar no nó
 (padrão `fiapx/web:dev`; `LOAD_IMAGES=""` pula).
 
@@ -57,7 +57,7 @@ medição de drenagem teria falhado apontando para a fila.
 | 3.5 | Recarrega no nó as imagens que mudaram no host (`LOAD_IMAGES`, padrão `fiapx/web:dev`) |
 | 4 | Os 4 charts com `--wait` e **sem `--atomic`** — rollback apagaria a evidência da falha |
 | 5 | **O portão do B1**: `kubectl top pods`, `top node`, requests/limits e o HPA |
-| 6 | Enfileira o acervo **pelo proxy da SPA** e cronometra a drenagem (2ª metade do spike 4) |
+| 6 | Abre os túneis, enfileira o acervo **pelo proxy da SPA** e cronometra a drenagem (2ª metade do spike 4) |
 | 7 | Força um upgrade com tag inexistente e verifica se `--atomic` reverteu deixando o serviço de pé |
 | 8 | Para o minikube para devolver memória ao host |
 
@@ -77,6 +77,47 @@ falharam; procure a string `FALHOU:`. O número da drenagem sai marcado com `###
 | pods `Pending` com `Insufficient memory` | a soma dos requests passou do alocável do nó |
 | HPA com alvo `<unknown>` | `metrics-server` desligado |
 | `a API nao responde pelo proxy da SPA` | o pod da SPA subiu antes do Service `video-api` existir (ver abaixo) |
+| `o tunel nao abriu para X` | o `kubectl port-forward` não subiu; confira se o Service existe e tem endpoint |
+| timeout de exatos 20 s num endereço `192.168.49.x` | **falta de rota**, não serviço fora do ar — ver a seção dos NodePorts |
+
+## Por que NodePort não serve nesta máquina — medido em 2026-12-04
+
+A primeira rodada do script falhou **num único passo**, a drenagem, com
+`a API nao responde pelo proxy da SPA` depois de exatos 20 s. O 20 s cravado é a pista: foi
+**timeout**, não `connection refused` — ninguém recusou a conexão, ela não chegou a lugar algum.
+
+A causa, medida na tabela de rotas do Windows:
+
+```
+Get-NetRoute -AddressFamily IPv4 | ? DestinationPrefix -like 192.168.*
+  192.168.15.0/24   0.0.0.0   Wi-Fi      ← só a LAN
+  (nenhuma rota para 192.168.49.0/24)
+```
+
+**O Windows não tem rota para a rede do minikube.** Com o driver `docker`, o nó vive numa bridge
+dentro da VM do WSL2, e o host não a enxerga: o pacote para `192.168.49.2:30080` cai no gateway
+padrão, sai pela Wi-Fi em direção à internet e se perde. O próprio minikube contorna isso para o
+API server **publicando a porta em `127.0.0.1`** — é por isso que `kubectl` funciona e o NodePort
+não.
+
+Então o acesso do host (e do navegador) é por **túnel**, com portas fixas:
+
+| Serviço | Túnel | Para quê |
+|---|---|---|
+| `fiapx-web` | `127.0.0.1:8081` → `:80` | a SPA, e a API por dentro dela em `/api` |
+| `s3` | `127.0.0.1:9090` → `:9090` | o `PUT` assinado, que vai do navegador direto ao storage |
+
+E isso **melhora** o `publicEndpoint`: ele passa a ser `http://127.0.0.1:9090`, que é igual em
+qualquer máquina, em vez do IP do minikube, que muda.
+
+⚠️ **O `port-forward` não balanceia** — fixa num pod só. Serve para exercitar o fluxo e para a
+demo; **não serve** como instrumento de teste de indisponibilidade, que precisa de cliente dentro
+do cluster passando pelo kube-proxy.
+
+O NodePort continua declarado nos Services e continua certo — num cluster Linux ele é o caminho
+natural. Aqui ele só não tem rota.
+
+---
 
 ## Armadilha do proxy: a ordem importa
 
@@ -98,5 +139,9 @@ dar CrashLoop até o CoreDNS responder; o kubelet reinicia e resolve sozinho.
   decisão sobre pacote público ou `imagePullSecret`.
 - **Não prova expiração de objeto.** O S3Mock aceita e relê `put-bucket-lifecycle-configuration`, mas
   não anota `x-amz-expiration` nem expira nada. O `410 Gone` do download se testa por estado forçado.
-- **Não testa indisponibilidade zero.** `kubectl port-forward` fixa num pod só e não serve de
-  instrumento; isso precisa de cliente **dentro** do cluster, passando pelo kube-proxy.
+- **Não testa indisponibilidade zero.** O `port-forward` que ele usa para alcançar o cluster fixa
+  num pod só — justamente por isso não serve de instrumento aqui. Esse teste precisa de cliente
+  **dentro** do cluster, passando pelo kube-proxy.
+- **Não deixa o cluster de pé para inspeção.** A fase 8 para o minikube, e **o `minikube stop`
+  remove o contexto do kubeconfig** (medido 2026-12-04): depois do script, `kubectl` não tem mais
+  para onde apontar. Para inspecionar, rode `minikube start` antes.
