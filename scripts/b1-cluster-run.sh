@@ -12,6 +12,7 @@ MK_IP="${MK_IP:-192.168.49.2}"
 OWNER="${OWNER:-rm368677}"
 DRAIN_CLIPS="${DRAIN_CLIPS:-10}"
 CLIPS_DIR="${CLIPS_DIR:-$ROOT/demo-clips}"
+LOAD_IMAGES="${LOAD_IMAGES:-fiapx/web:dev}"
 LOG="${LOG:-$ROOT/.b1-cluster-run-$(date +%Y%m%d-%H%M%S).log}"
 
 HELM="${HELM:-}"
@@ -95,6 +96,20 @@ kubectl exec -n "$NS" deploy/rabbitmq -- rabbitmq-diagnostics status 2>/dev/null
 
 log "postgres aceita conexao no banco certo?"
 kubectl exec -n "$NS" deploy/postgres -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "select current_database()"' 2>&1 | head -2
+
+section "3.5 RECARREGAR IMAGENS QUE MUDARAM NO HOST"
+# O pullPolicy e IfNotPresent: se a imagem reconstruida no host nao for recarregada, o
+# kubelet usa a VELHA que ja esta no no e nada avisa. O sintoma e cruel - a aplicacao
+# sobe saudavel servindo o artefato errado. LOAD_IMAGES="" pula esta fase.
+for img in $LOAD_IMAGES; do
+  log "minikube image load $img ..."
+  t0=$(date +%s)
+  if minikube image load "$img"; then
+    log "  OK em $(( $(date +%s)-t0 ))s"
+  else
+    fail "minikube image load $img"
+  fi
+done
 
 section "4. SERVICOS"
 # Sem --atomic de proposito nesta primeira instalacao: --atomic faz rollback e APAGA a
