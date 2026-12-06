@@ -218,37 +218,42 @@ section "3.5 RECARREGAR IMAGENS QUE MUDARAM NO HOST"
 # entrou em 2026-12-03, entao a API respondia 405 e a drenagem nunca teria como medir -
 # com os pods todos Ready e nenhuma mensagem de erro em lugar nenhum.
 #
-# Comparar digest antes de carregar e barato e diz a verdade; carregar as quatro as cegas
-# esconderia de novo qual divergiu. LOAD_IMAGES="" pula esta fase.
+# Comparar antes de carregar e barato e diz qual divergiu; carregar as quatro as cegas
+# esconderia isso. LOAD_IMAGES="" pula esta fase.
+#
+# Duas armadilhas medidas em 2026-12-06, e as duas fazem o instrumento obvio mentir.
+#
+# 1. `minikube image load` e `minikube image rm` sao NO-OP nesta maquina: saem 0 e o no nao muda.
+#    Medido nas quatro imagens, em duas rodadas, com 925 GB livres no no. O pipe por
+#    `docker exec -i` no container do no funciona - 16s a 86s por imagem.
+# 2. O host roda Docker Desktop com containerd snapshotter, entao `docker save` produz arquivo
+#    OCI e carregar isso no dockerd classico do no RECRIA a imagem com outro config digest.
+#    Comparar `.Id` acusaria divergencia para sempre: host 9cf32442c18d contra no 2d2fe26bfa81,
+#    ambos com `Created` 2026-12-04T22:46:09.816371534Z. Por isso o instrumento e `.Created`.
 RECARREGADAS=()
 for img in $LOAD_IMAGES; do
-  id_host=$(docker image inspect "$img" --format '{{.Id}}' 2>/dev/null)
-  if [[ -z "$id_host" ]]; then
+  nasc_host=$(docker image inspect "$img" --format '{{.Created}}' 2>/dev/null)
+  if [[ -z "$nasc_host" ]]; then
     fail "$img nao existe no host; o no fica com o que ja tem"
     continue
   fi
-  id_no=$(minikube ssh -- "docker image inspect $img --format '{{.Id}}'" 2>/dev/null | tr -d '\r')
-  if [[ "$id_host" == "$id_no" ]]; then
-    log "  $img: o no ja tem esta (${id_host:7:12})"
+  nasc_no=$(minikube ssh -- "docker image inspect $img --format '{{.Created}}'" 2>/dev/null | tr -d '\r')
+  if [[ "$nasc_host" == "$nasc_no" ]]; then
+    log "  $img: o no ja tem esta ($nasc_host)"
     continue
   fi
-  log "  $img: DIVERGE - host ${id_host:7:12} contra no ${id_no:7:12}; carregando..."
+  log "  $img: DIVERGE - host $nasc_host contra no ${nasc_no:-ausente}; carregando..."
   t0=$(date +%s)
-  # --overwrite=true ja e o padrao e NAO basta: em 2026-12-06 o load saiu 0, o rollout trocou
-  # os quatro pods e a API seguiu respondendo 405 com o codigo de 2026-11-28. Apagar a tag
-  # velha no no tira a ambiguidade, e reconferir o digest depois e o que impede a rodada
-  # inteira de seguir sobre uma suposicao.
-  minikube image rm "$img" >/dev/null 2>&1 || true
-  if minikube image load "$img"; then
-    id_pos=$(minikube ssh -- "docker image inspect $img --format '{{.Id}}'" 2>/dev/null | tr -d '\r')
-    if [[ "$id_pos" == "$id_host" ]]; then
-      log "    OK em $(( $(date +%s)-t0 ))s; no confirmado em ${id_pos:7:12}"
+  if docker save "$img" 2>/dev/null | docker exec -i minikube docker load >/dev/null 2>&1; then
+    nasc_pos=$(minikube ssh -- "docker image inspect $img --format '{{.Created}}'" 2>/dev/null | tr -d '\r')
+    if [[ "$nasc_pos" == "$nasc_host" ]]; then
+      log "    OK em $(( $(date +%s)-t0 ))s; no confirmado em $nasc_pos"
       RECARREGADAS+=("$img")
     else
-      fail "$img: o load saiu 0 mas o no segue em ${id_pos:7:12} em vez de ${id_host:7:12}"
+      fail "$img: a carga saiu 0 mas o no segue em ${nasc_pos:-ausente} em vez de $nasc_host"
     fi
   else
-    fail "minikube image load $img"
+    fail "nao consegui carregar $img no no"
   fi
 done
 
@@ -273,10 +278,9 @@ helm_install video-processor "$ROOT/fiapx-services/charts/video-processor"
 helm_install notifier "$ROOT/fiapx-services/charts/notifier"
 helm_install fiapx-web "$ROOT/fiapx-web/charts/fiapx-web"
 
-# minikube image load poe a imagem no ARMAZENAMENTO do no, e nao troca o container que ja
-# roda. Com o pod template inalterado o Helm nao reinicia nada e o kubelet mantem o antigo.
-# Medido 2026-12-06: as quatro imagens entraram no no, o ReplicaSet seguiu 5fdcc499b e a API
-# continuou respondendo 405. Carregar sem reiniciar nao serve para nada.
+# Carregar mexe no ARMAZENAMENTO do no e nao troca o container que ja roda: com o pod template
+# inalterado o Helm nao reinicia nada e o kubelet mantem o antigo. Medido 2026-12-06: as quatro
+# imagens entraram no no, o ReplicaSet seguiu 5fdcc499b e a API continuou respondendo 405.
 for img in "${RECARREGADAS[@]:-}"; do
   [[ -z "$img" ]] && continue
   alvos=$(kubectl get deploy -n "$NS" -o json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const img=process.argv[1];const r=[];for(const d of JSON.parse(s).items){const t=d.spec.template.spec;const cs=[...(t.containers||[]),...(t.initContainers||[])];if(cs.some(c=>c.image===img))r.push(d.metadata.name)}console.log(r.join(" "))}catch(e){console.log("")}})' "$img")
@@ -291,15 +295,17 @@ done
 # load e o rollout sairam ambos com sucesso e o pod seguiu no codigo velho - 405 em GET
 # /videos, com tudo Ready e nenhum erro em lugar nenhum. imageID do containerStatus e a
 # unica leitura que pega isso.
+# O `imageID` do pod vem do armazenamento do NO, nao do host - e os dois IDs nunca coincidem
+# aqui (ver a nota do containerd snapshotter na fase 3.5). Logo a comparacao e contra o no.
 for img in "${RECARREGADAS[@]:-}"; do
   [[ -z "$img" ]] && continue
-  id_host=$(docker image inspect "$img" --format '{{.Id}}' 2>/dev/null)
-  hex="${id_host#sha256:}"
+  id_no=$(minikube ssh -- "docker image inspect $img --format '{{.Id}}'" 2>/dev/null | tr -d '\r')
+  hex="${id_no#sha256:}"
   app="${img#fiapx/}"; app="${app%:dev}"
   [[ "$app" == "web" ]] && app="fiapx-web"
   em_uso=$(kubectl get pods -n "$NS" -l "app=$app" -o jsonpath='{.items[*].status.containerStatuses[*].imageID}' 2>/dev/null)
   if [[ -n "$hex" && "$em_uso" == *"$hex"* ]]; then
-    log "  $app: os pods executam ${hex:0:12}, igual ao host"
+    log "  $app: os pods executam ${hex:0:12}, igual ao no"
   else
     fail "$app: nenhum pod executa ${hex:0:12}; imageID em uso: ${em_uso:-vazio}"
   fi
