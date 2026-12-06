@@ -98,15 +98,16 @@ carregar as quatro às cegas — carregar sem comparar esconderia de novo qual e
 | 1 | Sobe o cluster; registra memória do host antes e depois, e o alocável do nó |
 | 2 | Secret por arquivo + os 5 manifestos da plataforma, com `rollout status` em cada |
 | 3 | **Não confia em `Ready`**: HTTP real no S3Mock, `root folder` do log, watermark do RabbitMQ, banco do Postgres |
-| 3.5 | Recarrega no nó as imagens que mudaram no host (`LOAD_IMAGES`, padrão `fiapx/web:dev`) |
-| 4 | Os 4 charts com `--wait` e **sem `--atomic`** — rollback apagaria a evidência da falha |
+| 3.5 | Compara host × nó pelas 4 imagens (`LOAD_IMAGES`), carrega as que divergirem e **reconfere o digest do nó**; `OK` do `image load` não prova nada |
+| 4 | Os 4 charts com `--wait` e **sem `--atomic`** — rollback apagaria a evidência da falha —, depois `rollout restart` do que recarregou e **asserção do `imageID` do pod** |
 | 5 | **O portão do B1**: espera amostra de **todos** os pods e do nó, depois `top pods`, `top node`, requests/limits e o HPA |
 | 6 | Abre os túneis, enfileira o acervo **pelo proxy da SPA** e cronometra a drenagem (2ª metade do spike 4) |
 | 7 | Força um upgrade com tag inexistente e verifica se `--atomic` reverteu deixando o serviço de pé |
 | 8 | Para o minikube para devolver memória ao host |
 
-A fase 6 passa por `http://<ip>:30080/api`, que é **o mesmo caminho do navegador** — então ela testa
-o proxy, o Service e a assinatura de URL de uma vez, não só a fila.
+A fase 6 passa pelo túnel em `http://127.0.0.1:8081/api`, que atravessa **o nginx da SPA** — o mesmo
+caminho do navegador — então ela testa o proxy, o Service e a assinatura de URL de uma vez, não só a
+fila. Não é NodePort: ver a seção de 2026-12-04 sobre por que ele não serve nesta máquina.
 
 ## Ler o resultado
 
@@ -212,6 +213,61 @@ O NodePort continua declarado nos Services e continua certo — num cluster Linu
 natural. Aqui ele só não tem rota.
 
 ---
+
+## `405` em `GET /api/videos`: é sempre imagem velha no nó
+
+Este `405` voltou **três rodadas seguidas**, por três motivos diferentes, e cada vez custou tempo
+perseguindo o suspeito errado (túnel, versão do `kubectl`, CORS, proxy). O diagnóstico está fechado
+por medição em 2026-12-06, e a ordem de leitura é esta:
+
+**1. Olhe se o `405` tem header `Allow`.** Não tem, e o corpo é vazio? É a **aplicação**. Assinatura
+medida do `video-api`, pedindo `DELETE /videos` ao container standalone:
+
+```
+HTTP/1.1 405 Method Not Allowed
+content-length: 0
+                          ← nenhum Allow
+```
+
+É exatamente o que o cluster devolveu. O `405` do **nginx** viria com página HTML
+(`Content-Type: text/html`, corpo de ~150 bytes), então corpo vazio já exclui o proxy.
+
+**2. O nginx da SPA está provado inocente — não o investigue de novo.** Medido com a imagem
+`fiapx/web:dev` apontada para um upstream **falso** que só registra o que recebe (um `nginx:alpine`
+com alias de rede `video-api`):
+
+```
+$ docker network create fiapx-diag
+$ docker run -d --name fake-api --network fiapx-diag --network-alias video-api nginx:alpine
+$ docker run -d --name web-diag --network fiapx-diag -p 8099:8080 fiapx/web:dev
+$ curl -s -i http://127.0.0.1:8099/api/videos | head -1
+HTTP/1.1 404 Not Found
+$ docker logs fake-api | tail -1
+172.22.0.3 - - [...] "GET /videos HTTP/1.1" 404 153 "-" "curl/8.8.0"
+```
+
+O `proxy_pass http://video-api:80/` com barra final troca o prefixo `/api/` por `/` e **não** mexe no
+método. Note que este teste também é a única forma de rodar `nginx -t` daquela imagem: sem um
+`video-api` resolvível ela não sobe, e isso não é config errada.
+
+**3. Então é o nó servindo imagem velha — e `OK` no log não prova o contrário.** Na rodada das 16:05
+de 2026-12-06 o tarball estava **certo** (o `manifest.json` do cache do host trazia
+`Config: sha256:9cf324…`, gravado às 16:08 do mesmo dia — não era cache obsoleto), as quatro imagens
+reportaram `OK`, o `rollout restart` subiu **4 réplicas novas** com `rollout status` bem sucedido, e a
+API seguiu respondendo o código de **2026-11-28**. `--overwrite=true` já é o padrão do
+`minikube image load` e não impediu.
+
+As duas leituras que fecham isso agora estão no script, e **abortam a rodada** em vez de deixá-la
+medir sobre uma suposição:
+
+```bash
+minikube ssh -- "docker image inspect fiapx/video-api:dev --format '{{.Id}}'"
+kubectl get pods -n fiapx -l app=video-api -o jsonpath='{.items[*].status.containerStatuses[*].imageID}'
+```
+
+A segunda é a que importa: `imageID` do `containerStatus` é a **única** leitura que diz o que está de
+fato em execução. Tudo o mais — `Ready 1/1`, `/q/health` em `200`, `rollout status` satisfeito — mente
+junto.
 
 ## Armadilha do proxy: a ordem importa
 
