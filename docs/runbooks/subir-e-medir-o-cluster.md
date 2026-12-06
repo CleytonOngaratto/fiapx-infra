@@ -98,7 +98,7 @@ carregar as quatro às cegas — carregar sem comparar esconderia de novo qual e
 | 1 | Sobe o cluster; registra memória do host antes e depois, e o alocável do nó |
 | 2 | Secret por arquivo + os 5 manifestos da plataforma, com `rollout status` em cada |
 | 3 | **Não confia em `Ready`**: HTTP real no S3Mock, `root folder` do log, watermark do RabbitMQ, banco do Postgres |
-| 3.5 | Compara host × nó pelas 4 imagens (`LOAD_IMAGES`), carrega as que divergirem e **reconfere o digest do nó**; `OK` do `image load` não prova nada |
+| 3.5 | Compara host × nó pelas 4 imagens (`LOAD_IMAGES`) por **`.Created`**, carrega as que divergirem por `docker exec -i minikube docker load` e **reconfere**; `minikube image load` é NO-OP aqui |
 | 4 | Os 4 charts com `--wait` e **sem `--atomic`** — rollback apagaria a evidência da falha —, depois `rollout restart` do que recarregou e **asserção do `imageID` do pod** |
 | 5 | **O portão do B1**: espera amostra de **todos** os pods e do nó, depois `top pods`, `top node`, requests/limits e o HPA |
 | 6 | Abre os túneis, enfileira o acervo **pelo proxy da SPA** e cronometra a drenagem (2ª metade do spike 4) |
@@ -250,24 +250,50 @@ O `proxy_pass http://video-api:80/` com barra final troca o prefixo `/api/` por 
 método. Note que este teste também é a única forma de rodar `nginx -t` daquela imagem: sem um
 `video-api` resolvível ela não sobe, e isso não é config errada.
 
-**3. Então é o nó servindo imagem velha — e `OK` no log não prova o contrário.** Na rodada das 16:05
-de 2026-12-06 o tarball estava **certo** (o `manifest.json` do cache do host trazia
-`Config: sha256:9cf324…`, gravado às 16:08 do mesmo dia — não era cache obsoleto), as quatro imagens
-reportaram `OK`, o `rollout restart` subiu **4 réplicas novas** com `rollout status` bem sucedido, e a
-API seguiu respondendo o código de **2026-11-28**. `--overwrite=true` já é o padrão do
-`minikube image load` e não impediu.
+**3. Então é o nó servindo imagem velha — e `minikube image load` não conserta, porque é NO-OP aqui.**
+Medido em 2026-12-06, nas quatro imagens e em duas rodadas: `minikube image load` e
+`minikube image rm` saem **`0`** e o nó não muda. Não é disco — o nó tinha **925 GB livres** (`df` em
+`/var`, 4% usado) — e não é falta de flag, porque `--overwrite=true` já é o padrão.
 
-As duas leituras que fecham isso agora estão no script, e **abortam a rodada** em vez de deixá-la
-medir sobre uma suposição:
+O caminho que **funciona** é o pipe direto no container do nó, porque o nó do minikube *é* um
+container no Docker do host:
 
 ```bash
-minikube ssh -- "docker image inspect fiapx/video-api:dev --format '{{.Id}}'"
-kubectl get pods -n fiapx -l app=video-api -o jsonpath='{.items[*].status.containerStatuses[*].imageID}'
+docker save fiapx/video-api:dev | docker exec -i minikube docker load
+```
+
+Medido: 16 s a 86 s por imagem. ⚠️ **Não troque por `minikube ssh -- docker load`** — ele aloca TTY,
+corrompe o binário no stdin e morre em `Process exited with status 130 from signal INT`.
+
+**O instrumento de comparação é `.Created`, nunca `.Id`.** O host roda Docker Desktop com
+**containerd snapshotter** (`docker info` → `driver-type: io.containerd.snapshotter.v1`), então
+`docker save` produz arquivo **OCI** e carregá-lo no dockerd clássico do nó **recria a imagem com
+outro config digest**:
+
+```
+host  sha256:9cf32442c18d…   Created 2026-12-04T22:46:09.816371534Z
+no    sha256:2d2fe26bfa81…   Created 2026-12-04T22:46:09.816371534Z
+```
+
+Mesmo conteúdo, ID diferente, `Created` idêntico ao nanosegundo. Comparar `.Id` entre host e nó
+acusaria divergência **para sempre**, inclusive depois de uma carga bem sucedida.
+
+As duas leituras que fecham isso estão no script e **abortam a rodada** em vez de deixá-la medir
+sobre uma suposição — note que a segunda compara contra o **nó**, porque o `imageID` do pod vem do
+armazenamento do nó:
+
+```bash
+minikube ssh -- "docker image inspect fiapx/video-api:dev --format '{{.Created}}'"
+kubectl get pods -n default -l app=video-api -o jsonpath='{.items[*].status.containerStatuses[*].imageID}'
 ```
 
 A segunda é a que importa: `imageID` do `containerStatus` é a **única** leitura que diz o que está de
 fato em execução. Tudo o mais — `Ready 1/1`, `/q/health` em `200`, `rollout status` satisfeito — mente
 junto.
+
+**Provado de ponta a ponta em 2026-12-06:** carregada pelo pipe e com `rollout restart` depois, os 4
+pods passaram a executar `2d2fe26bfa81` e `GET /videos` devolveu **`200`** com `[]`. O
+`video-processor`, que estava em `0/1` com 7 restarts na imagem velha, subiu `1/1`.
 
 ## Armadilha do proxy: a ordem importa
 
