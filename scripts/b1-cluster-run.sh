@@ -234,9 +234,19 @@ for img in $LOAD_IMAGES; do
   fi
   log "  $img: DIVERGE - host ${id_host:7:12} contra no ${id_no:7:12}; carregando..."
   t0=$(date +%s)
+  # --overwrite=true ja e o padrao e NAO basta: em 2026-12-06 o load saiu 0, o rollout trocou
+  # os quatro pods e a API seguiu respondendo 405 com o codigo de 2026-11-28. Apagar a tag
+  # velha no no tira a ambiguidade, e reconferir o digest depois e o que impede a rodada
+  # inteira de seguir sobre uma suposicao.
+  minikube image rm "$img" >/dev/null 2>&1 || true
   if minikube image load "$img"; then
-    log "    OK em $(( $(date +%s)-t0 ))s"
-    RECARREGADAS+=("$img")
+    id_pos=$(minikube ssh -- "docker image inspect $img --format '{{.Id}}'" 2>/dev/null | tr -d '\r')
+    if [[ "$id_pos" == "$id_host" ]]; then
+      log "    OK em $(( $(date +%s)-t0 ))s; no confirmado em ${id_pos:7:12}"
+      RECARREGADAS+=("$img")
+    else
+      fail "$img: o load saiu 0 mas o no segue em ${id_pos:7:12} em vez de ${id_host:7:12}"
+    fi
   else
     fail "minikube image load $img"
   fi
@@ -275,6 +285,24 @@ for img in "${RECARREGADAS[@]:-}"; do
     kubectl rollout restart -n "$NS" "deploy/$d" >/dev/null 2>&1 || fail "rollout restart de $d"
     kubectl rollout status -n "$NS" "deploy/$d" --timeout=240s || fail "rollout de $d apos recarregar $img"
   done
+done
+
+# O instrumento que faltava: o que o container esta REALMENTE executando. Em 2026-12-06 o
+# load e o rollout sairam ambos com sucesso e o pod seguiu no codigo velho - 405 em GET
+# /videos, com tudo Ready e nenhum erro em lugar nenhum. imageID do containerStatus e a
+# unica leitura que pega isso.
+for img in "${RECARREGADAS[@]:-}"; do
+  [[ -z "$img" ]] && continue
+  id_host=$(docker image inspect "$img" --format '{{.Id}}' 2>/dev/null)
+  hex="${id_host#sha256:}"
+  app="${img#fiapx/}"; app="${app%:dev}"
+  [[ "$app" == "web" ]] && app="fiapx-web"
+  em_uso=$(kubectl get pods -n "$NS" -l "app=$app" -o jsonpath='{.items[*].status.containerStatuses[*].imageID}' 2>/dev/null)
+  if [[ -n "$hex" && "$em_uso" == *"$hex"* ]]; then
+    log "  $app: os pods executam ${hex:0:12}, igual ao host"
+  else
+    fail "$app: nenhum pod executa ${hex:0:12}; imageID em uso: ${em_uso:-vazio}"
+  fi
 done
 
 log "nada ficou Pending?"
