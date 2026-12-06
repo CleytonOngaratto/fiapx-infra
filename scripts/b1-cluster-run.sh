@@ -15,6 +15,8 @@ DRAIN_CLIPS="${DRAIN_CLIPS:-10}"
 CLIPS_DIR="${CLIPS_DIR:-$ROOT/demo-clips}"
 LOAD_IMAGES="${LOAD_IMAGES:-fiapx/web:dev}"
 RUN_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+DOCKER_DESKTOP="${DOCKER_DESKTOP:-C:/Program Files/Docker/Docker/Docker Desktop.exe}"
+DOCKER_WAIT="${DOCKER_WAIT:-360}"
 LOG="${LOG:-$ROOT/.b1-cluster-run-$(date +%Y%m%d-%H%M%S).log}"
 
 HELM="${HELM:-}"
@@ -76,6 +78,35 @@ code_procs() {
   powershell.exe -NoProfile -Command '(Get-Process Code -ErrorAction SilentlyContinue | Measure-Object).Count' 2>/dev/null | tr -d '\r'
 }
 
+# O minikube com driver docker morre em PROVIDER_DOCKER_VERSION_EXIT_1 falando de
+# "open //./pipe/dockerDesktopLinuxEngine" - mensagem que parece defeito dele e e so o
+# Docker Desktop fechado. Ele nao volta sozinho depois de uma atualizacao do Windows, e
+# numa rodada destacada ninguem esta olhando para notar. Lancar direto do bash (sem
+# PowerShell no meio) evita o inferno de aspas do caminho com espaco.
+ensure_docker() {
+  if docker info >/dev/null 2>&1; then
+    log "engine do docker ja responde"
+    return 0
+  fi
+  if [[ ! -f "$DOCKER_DESKTOP" ]]; then
+    fail "engine fora do ar e nao achei o Docker Desktop em $DOCKER_DESKTOP"
+    return 1
+  fi
+  log "engine fora do ar; lancando o Docker Desktop (ate ${DOCKER_WAIT}s)..."
+  "$DOCKER_DESKTOP" >/dev/null 2>&1 &
+  local esperou=0
+  while (( esperou < DOCKER_WAIT )); do
+    sleep 5
+    esperou=$((esperou + 5))
+    if docker info >/dev/null 2>&1; then
+      log "  engine respondeu apos ${esperou}s"
+      return 0
+    fi
+  done
+  fail "o engine do docker nao respondeu em ${DOCKER_WAIT}s"
+  return 1
+}
+
 json_field() {
   node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const o=JSON.parse(s);console.log(o[process.argv[1]]??"")}catch(e){console.log("")}})' "$1"
 }
@@ -87,6 +118,13 @@ log "helm ......: $HELM"
 log "clipes ....: $CLIPS_DIR"
 log "memoria host antes: $(host_mem)"
 log "processos Code ...: $(code_procs)"
+
+section "0. ENGINE DO DOCKER"
+if ! ensure_docker; then
+  log "sem engine nao ha cluster; abortando"
+  exit 1
+fi
+log "memoria host com o engine de pe: $(host_mem)"
 
 section "1. SUBIR O CLUSTER"
 log "minikube start..."

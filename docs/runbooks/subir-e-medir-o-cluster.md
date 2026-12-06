@@ -26,9 +26,16 @@ HTTP de verdade por dentro do pod em vez de confiar no `Ready`.
 
 Num terminal **fora do VS Code** (Windows Terminal, PowerShell):
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\PROJETOS\FIAP\Entregáveis Hackaton\.b1-launch.ps1"
 ```
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\cleyt\.fiapx-b1.ps1"
+```
+
+O launcher vive **fora do projeto e num caminho sem acento**, de propósito: o console desta máquina
+roda em codepage 850, e um caminho com `Entregáveis` colado num terminal pode não resolver — o
+PowerShell então sai **sem gravar nada**, o que se lê como "rodei e não aconteceu". Ele também grava
+o próprio log em `C:\Users\cleyt\.fiapx-b1.log` **antes** de procurar o projeto, para que esse
+modo de falha deixe rastro. E o comando acima é literal nos dois shells: `%USERPROFILE%` só expande
+no `cmd.exe` e `$env:USERPROFILE` só no PowerShell, então nenhum dos dois serve para os dois.
 
 Ele espera o VS Code fechar (limite 40 min; se não fechar, **aborta sem subir o cluster**), dá 30 s
 para a memória assentar e chama o script. Se preferir sem espera, feche o editor e chame direto:
@@ -38,6 +45,7 @@ cd fiapx-infra/scripts && ./b1-cluster-run.sh
 ```
 
 Variáveis que valem ajustar: `DRAIN_CLIPS` (padrão 10), `SPA_PORT` (8081), `S3_PORT` (9090),
+`DOCKER_WAIT` (360 s de espera pelo engine),
 `DRAIN_CLIPS=0` para pular a drenagem, e `LOAD_IMAGES` — a lista de imagens a recarregar no nó
 (padrão `fiapx/web:dev`; `LOAD_IMAGES=""` pula).
 
@@ -51,6 +59,7 @@ medição de drenagem teria falhado apontando para a fila.
 
 | Fase | O que mede ou prova |
 |---|---|
+| 0 | Garante o engine do Docker: se não responder, **lança o Docker Desktop** e espera até `DOCKER_WAIT` |
 | 1 | Sobe o cluster; registra memória do host antes e depois, e o alocável do nó |
 | 2 | Secret por arquivo + os 5 manifestos da plataforma, com `rollout status` em cada |
 | 3 | **Não confia em `Ready`**: HTTP real no S3Mock, `root folder` do log, watermark do RabbitMQ, banco do Postgres |
@@ -71,6 +80,8 @@ falharam; procure a string `FALHOU:`. O número da drenagem sai marcado com `###
 
 | Sintoma no log | Causa provável |
 |---|---|
+| `PROVIDER_DOCKER_VERSION_EXIT_1` / `open //./pipe/dockerDesktopLinuxEngine` | **Docker Desktop fechado** — não é defeito do minikube; ver a fase 0 |
+| `o engine do docker nao respondeu em Ns` | o Docker Desktop foi lançado e não ficou pronto: host muito pressionado, ou subiu pedindo login |
 | `s3 esta Ready e NAO responde HTTP` | host paginando — algo pesado ficou aberto |
 | `root folder` com `<default temp-dir>` | variável do S3Mock com nome errado; os dados somem no restart |
 | watermark `computed to` ≈ 0,4 × o limite | o `rabbitmq.conf` não foi lido; publishers vão entrar em flow control na demo |
@@ -80,6 +91,29 @@ falharam; procure a string `FALHOU:`. O número da drenagem sai marcado com `###
 | `o tunel nao abriu para X` | o `kubectl port-forward` não subiu; confira se o Service existe e tem endpoint |
 | timeout de exatos 20 s num endereço `192.168.49.x` | **falta de rota**, não serviço fora do ar — ver a seção dos NodePorts |
 
+
+## O engine do Docker, e por que a fase 0 existe
+
+Medido em 2026-12-05: depois de uma atualização do Windows (build 26200 → 26300) o Docker Desktop
+**não voltou sozinho**, e a rodada destacada morreu na fase 1 com
+
+```
+X Exiting due to PROVIDER_DOCKER_VERSION_EXIT_1:
+  open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.
+```
+
+A mensagem engana: fala de *pipe* e de *provider version*, e parece defeito do minikube. É só o
+engine fora do ar — `docker info` falha e não há **nenhum** processo do Docker de pé. Numa rodada sem
+ninguém olhando isso custa a sessão inteira, então a fase 0 resolve: se `docker info` não responder,
+ela lança `C:/Program Files/Docker/Docker/Docker Desktop.exe` e espera o engine atender.
+
+O lançamento é **direto do bash**, sem PowerShell no meio, porque o caminho tem espaço e as aspas
+somem em argumento de executável nativo nesta máquina. Medido no mesmo dia: 6 processos do Docker em
+10 s, e `docker version` respondendo **server 28.4.0** em menos de 90 s.
+
+A fase **não** se recusa a continuar se o Docker já estiver de pé — nesse caso ela registra e passa.
+E se o Docker Desktop subir pedindo login ou aceite de termos, o engine nunca atende e a fase falha
+por timeout: aí é intervenção manual, uma vez.
 ## Por que NodePort não serve nesta máquina — medido em 2026-12-04
 
 A primeira rodada do script falhou **num único passo**, a drenagem, com
