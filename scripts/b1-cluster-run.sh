@@ -220,6 +220,7 @@ section "3.5 RECARREGAR IMAGENS QUE MUDARAM NO HOST"
 #
 # Comparar digest antes de carregar e barato e diz a verdade; carregar as quatro as cegas
 # esconderia de novo qual divergiu. LOAD_IMAGES="" pula esta fase.
+RECARREGADAS=()
 for img in $LOAD_IMAGES; do
   id_host=$(docker image inspect "$img" --format '{{.Id}}' 2>/dev/null)
   if [[ -z "$id_host" ]]; then
@@ -228,13 +229,14 @@ for img in $LOAD_IMAGES; do
   fi
   id_no=$(minikube ssh -- "docker image inspect $img --format '{{.Id}}'" 2>/dev/null | tr -d '\r')
   if [[ "$id_host" == "$id_no" ]]; then
-    log "  $img: o no ja tem esta"
+    log "  $img: o no ja tem esta (${id_host:7:12})"
     continue
   fi
-  log "  $img: DIVERGE do no (host $(docker image inspect "$img" --format '{{.Created}}' 2>/dev/null | cut -c1-19)); carregando..."
+  log "  $img: DIVERGE - host ${id_host:7:12} contra no ${id_no:7:12}; carregando..."
   t0=$(date +%s)
   if minikube image load "$img"; then
     log "    OK em $(( $(date +%s)-t0 ))s"
+    RECARREGADAS+=("$img")
   else
     fail "minikube image load $img"
   fi
@@ -260,6 +262,20 @@ helm_install video-api "$ROOT/fiapx-services/charts/video-api" \
 helm_install video-processor "$ROOT/fiapx-services/charts/video-processor"
 helm_install notifier "$ROOT/fiapx-services/charts/notifier"
 helm_install fiapx-web "$ROOT/fiapx-web/charts/fiapx-web"
+
+# minikube image load poe a imagem no ARMAZENAMENTO do no, e nao troca o container que ja
+# roda. Com o pod template inalterado o Helm nao reinicia nada e o kubelet mantem o antigo.
+# Medido 2026-12-06: as quatro imagens entraram no no, o ReplicaSet seguiu 5fdcc499b e a API
+# continuou respondendo 405. Carregar sem reiniciar nao serve para nada.
+for img in "${RECARREGADAS[@]:-}"; do
+  [[ -z "$img" ]] && continue
+  alvos=$(kubectl get deploy -n "$NS" -o json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const img=process.argv[1];const r=[];for(const d of JSON.parse(s).items){const t=d.spec.template.spec;const cs=[...(t.containers||[]),...(t.initContainers||[])];if(cs.some(c=>c.image===img))r.push(d.metadata.name)}console.log(r.join(" "))}catch(e){console.log("")}})' "$img")
+  for d in $alvos; do
+    log "reiniciando deploy/$d (usa $img, recem-carregada)"
+    kubectl rollout restart -n "$NS" "deploy/$d" >/dev/null 2>&1 || fail "rollout restart de $d"
+    kubectl rollout status -n "$NS" "deploy/$d" --timeout=240s || fail "rollout de $d apos recarregar $img"
+  done
+done
 
 log "nada ficou Pending?"
 kubectl get pods -n "$NS" --field-selector=status.phase=Pending -o wide 2>/dev/null | head
