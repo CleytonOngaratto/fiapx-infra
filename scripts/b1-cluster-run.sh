@@ -13,7 +13,7 @@ S3_PORT="${S3_PORT:-9090}"
 OWNER="${OWNER:-rm368677}"
 DRAIN_CLIPS="${DRAIN_CLIPS:-10}"
 CLIPS_DIR="${CLIPS_DIR:-$ROOT/demo-clips}"
-LOAD_IMAGES="${LOAD_IMAGES:-fiapx/web:dev}"
+LOAD_IMAGES="${LOAD_IMAGES:-fiapx/video-api:dev fiapx/video-processor:dev fiapx/notifier:dev fiapx/web:dev}"
 RUN_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 DOCKER_DESKTOP="${DOCKER_DESKTOP:-C:/Program Files/Docker/Docker/Docker Desktop.exe}"
 DOCKER_WAIT="${DOCKER_WAIT:-360}"
@@ -76,10 +76,15 @@ start_port_forward() {
   kubectl port-forward -n "$NS" "svc/$svc" "$lport:$rport" >>"$errlog" 2>&1 &
   local pf=$!
   PF_PIDS+=("$pf")
+  # Prontidao e o que o PROPRIO kubectl declara. Medido 2026-12-06: ele imprimia
+  # "Forwarding from 127.0.0.1:8081" e atendia 8 conexoes enquanto esta funcao reportava
+  # falha - a sonda era um curl com --max-time 2, curto demais para um tunel num host que
+  # pagina, e o "connection forcibly closed" no log era o curl desligando, nao o cluster.
   local i
   for i in $(seq 1 30); do
-    if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$lport/"; then
+    if grep -q "Forwarding from 127.0.0.1:$lport" "$errlog" 2>/dev/null; then
       log "  tunel aberto: 127.0.0.1:$lport -> $svc:$rport"
+      log "    sonda HTTP em /: $(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "http://127.0.0.1:$lport/" 2>/dev/null || echo 'sem resposta')"
       return 0
     fi
     if ! kill -0 "$pf" 2>/dev/null; then
@@ -206,12 +211,30 @@ kubectl exec -n "$NS" deploy/postgres -- sh -c 'psql -U "$POSTGRES_USER" -d "$PO
 section "3.5 RECARREGAR IMAGENS QUE MUDARAM NO HOST"
 # O pullPolicy e IfNotPresent: se a imagem reconstruida no host nao for recarregada, o
 # kubelet usa a VELHA que ja esta no no e nada avisa. O sintoma e cruel - a aplicacao
-# sobe saudavel servindo o artefato errado. LOAD_IMAGES="" pula esta fase.
+# sobe saudavel servindo o artefato errado.
+#
+# Medido 2026-12-06, e custou tres rodadas: o no servia um fiapx/video-api de 2026-11-28
+# enquanto o host tinha o de 2026-12-04, porque esta lista cobria so a SPA. O GET /videos
+# entrou em 2026-12-03, entao a API respondia 405 e a drenagem nunca teria como medir -
+# com os pods todos Ready e nenhuma mensagem de erro em lugar nenhum.
+#
+# Comparar digest antes de carregar e barato e diz a verdade; carregar as quatro as cegas
+# esconderia de novo qual divergiu. LOAD_IMAGES="" pula esta fase.
 for img in $LOAD_IMAGES; do
-  log "minikube image load $img ..."
+  id_host=$(docker image inspect "$img" --format '{{.Id}}' 2>/dev/null)
+  if [[ -z "$id_host" ]]; then
+    fail "$img nao existe no host; o no fica com o que ja tem"
+    continue
+  fi
+  id_no=$(minikube ssh -- "docker image inspect $img --format '{{.Id}}'" 2>/dev/null | tr -d '\r')
+  if [[ "$id_host" == "$id_no" ]]; then
+    log "  $img: o no ja tem esta"
+    continue
+  fi
+  log "  $img: DIVERGE do no (host $(docker image inspect "$img" --format '{{.Created}}' 2>/dev/null | cut -c1-19)); carregando..."
   t0=$(date +%s)
   if minikube image load "$img"; then
-    log "  OK em $(( $(date +%s)-t0 ))s"
+    log "    OK em $(( $(date +%s)-t0 ))s"
   else
     fail "minikube image load $img"
   fi
@@ -285,8 +308,17 @@ start_port_forward fiapx-web "$SPA_PORT" 80
 start_port_forward s3 "$S3_PORT" 9090
 API="http://127.0.0.1:$SPA_PORT/api"
 log "api pelo proxy da SPA: $API"
-if ! curl -s -o /dev/null --max-time 20 -H "X-Owner-Id: $OWNER" "$API/videos"; then
-  fail "a API nao responde pelo proxy da SPA; drenagem cancelada"
+API_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H "X-Owner-Id: $OWNER" "$API/videos")"
+API_RC=$?
+log "GET $API/videos -> http=${API_CODE:-?} curl=$API_RC"
+# Exigir 2xx, nao so "respondeu": um 405 aqui significa imagem velha no no, e deixar passar
+# faria a drenagem polir por 30 min uma lista que nunca vem.
+if [[ "$API_RC" != "0" ]] || [[ ! "${API_CODE:-000}" =~ ^2[0-9][0-9]$ ]]; then
+  fail "GET $API/videos nao devolveu 2xx (http=${API_CODE:-?}, curl=$API_RC); drenagem cancelada"
+  echo "      --- o que o curl ve ---"
+  curl -sv --max-time 30 -H "X-Owner-Id: $OWNER" "$API/videos" 2>&1 | head -25 | sed 's/^/      /'
+  echo "      --- o nginx da SPA reclama de que? ---"
+  kubectl logs -n "$NS" -l app=fiapx-web --tail=15 2>&1 | sed 's/^/      /'
 else
   mapfile -t FILES < <(ls "$CLIPS_DIR"/*.mp4 2>/dev/null | head -n "$DRAIN_CLIPS")
   log "${#FILES[@]} clipes para enfileirar"

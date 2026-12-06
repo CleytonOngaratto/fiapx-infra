@@ -67,11 +67,28 @@ Variáveis que valem ajustar: `DRAIN_CLIPS` (padrão 10), `SPA_PORT` (8081), `S3
 `DRAIN_CLIPS=0` para pular a drenagem, e `LOAD_IMAGES` — a lista de imagens a recarregar no nó
 (padrão `fiapx/web:dev`; `LOAD_IMAGES=""` pula).
 
-**Por que `LOAD_IMAGES` existe, e por que o padrão não é vazio:** o `pullPolicy` dos charts é
+**Por que `LOAD_IMAGES` existe, e por que o padrão são as QUATRO imagens:** o `pullPolicy` dos charts é
 `IfNotPresent`. Uma imagem reconstruída no host **não** chega ao nó sozinha, e o kubelet usa a velha
 **sem avisar nada** — a aplicação sobe saudável servindo o artefato errado. Foi o que quase aconteceu
 com a SPA em 2026-12-04: o bundle novo chama `/api`, o antigo chamava `http://localhost:8080`, e a
 medição de drenagem teria falhado apontando para a fila.
+
+**E em 2026-12-06 aconteceu de verdade, porque esta lista cobria só a SPA.** O nó servia um
+`fiapx/video-api:dev` de **28 de novembro** contra o de **4 de dezembro** no host:
+
+```
+host: sha256:9cf324…   criada 2026-12-04T22:46:09
+nó  : sha256:ee4547…   criada 2026-11-28T14:59:50
+```
+
+O `GET /videos` entrou no código em 3 de dezembro, então a API deployada devolvia
+**`405 Method Not Allowed`** — e tudo o mais parecia bem: pods `Ready`, `/q/health` em `200`, nenhum
+erro em log nenhum. **Isso custou três rodadas** perseguindo túnel e versão de `kubectl`.
+
+A fase 3.5 agora **compara o digest host × nó antes de carregar** e diz qual divergiu, em vez de
+carregar as quatro às cegas — carregar sem comparar esconderia de novo qual estava velha.
+
+> Regra prática: antes de culpar rede, proxy ou versão de cliente, **compare host × nó**.
 
 ## O que ele faz, em ordem
 
