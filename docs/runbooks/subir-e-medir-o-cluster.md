@@ -37,6 +37,24 @@ o próprio log em `C:\Users\cleyt\.fiapx-b1.log` **antes** de procurar o projeto
 modo de falha deixe rastro. E o comando acima é literal nos dois shells: `%USERPROFILE%` só expande
 no `cmd.exe` e `$env:USERPROFILE` só no PowerShell, então nenhum dos dois serve para os dois.
 
+A fonte da verdade é **`scripts/fiapx-b1-launcher.ps1`**, neste repositório. Para instalar ou
+atualizar a cópia que roda:
+
+```
+copy fiapx-infra\scripts\fiapx-b1-launcher.ps1 %USERPROFILE%\.fiapx-b1.ps1
+```
+
+Três armadilhas medidas estão embutidas nele, e é por isso que ele não é trivial:
+
+| Armadilha | Sintoma | O que ele faz |
+|---|---|---|
+| Console fecha e mata o processo (`CTRL_CLOSE_EVENT`) | parou em "aguardando" e nunca mais seguiu | **se relança destacado** e devolve o prompt na hora |
+| Sem saída nenhuma, parece travado | o operador fecha a janela e mata a rodada | **batimento no log a cada 60 s** |
+| Sobra 1 `Code.exe` sem janela que nunca morre | esperar `processos == 0` espera para sempre | condição é **`MainWindowHandle` == 0**, isto é, zero janelas |
+
+Ele também guarda o próprio pid em `%USERPROFILE%\.fiapx-b1.pid` e se recusa a subir um segundo
+launcher enquanto o primeiro estiver vivo.
+
 Ele espera o VS Code fechar (limite 40 min; se não fechar, **aborta sem subir o cluster**), dá 30 s
 para a memória assentar e chama o script. Se preferir sem espera, feche o editor e chame direto:
 
@@ -65,7 +83,7 @@ medição de drenagem teria falhado apontando para a fila.
 | 3 | **Não confia em `Ready`**: HTTP real no S3Mock, `root folder` do log, watermark do RabbitMQ, banco do Postgres |
 | 3.5 | Recarrega no nó as imagens que mudaram no host (`LOAD_IMAGES`, padrão `fiapx/web:dev`) |
 | 4 | Os 4 charts com `--wait` e **sem `--atomic`** — rollback apagaria a evidência da falha |
-| 5 | **O portão do B1**: `kubectl top pods`, `top node`, requests/limits e o HPA |
+| 5 | **O portão do B1**: espera amostra de **todos** os pods e do nó, depois `top pods`, `top node`, requests/limits e o HPA |
 | 6 | Abre os túneis, enfileira o acervo **pelo proxy da SPA** e cronometra a drenagem (2ª metade do spike 4) |
 | 7 | Força um upgrade com tag inexistente e verifica se `--atomic` reverteu deixando o serviço de pé |
 | 8 | Para o minikube para devolver memória ao host |
@@ -88,9 +106,34 @@ falharam; procure a string `FALHOU:`. O número da drenagem sai marcado com `###
 | pods `Pending` com `Insufficient memory` | a soma dos requests passou do alocável do nó |
 | HPA com alvo `<unknown>` | `metrics-server` desligado |
 | `a API nao responde pelo proxy da SPA` | o pod da SPA subiu antes do Service `video-api` existir (ver abaixo) |
-| `o tunel nao abriu para X` | o `kubectl port-forward` não subiu; confira se o Service existe e tem endpoint |
+| `o tunel nao abriu para X` | o log traz agora o `stderr` do `port-forward` e o `endpoints`/`svc` logo abaixo — leia-os antes de supor |
+| `versao do kubectl (X) nao casa com a do cluster (Y)` | o `kubectl` do `PATH` é o do Docker Desktop; ver a seção do kubectl |
+| `metrics-server so tem N de M pods` | leitura cedo demais; a fase 5 espera até 180 s, e se não completar a tabela sai furada |
 | timeout de exatos 20 s num endereço `192.168.49.x` | **falta de rota**, não serviço fora do ar — ver a seção dos NodePorts |
 
+
+## O `kubectl` certo não é o do `PATH`
+
+Medido em 2026-12-05: o `kubectl` que vence no `PATH` desta máquina é o do **Docker Desktop**,
+`v1.32.2`, contra um cluster `v1.35.1`. São **três minors** além da janela suportada de ±1, e o
+próprio `minikube start` avisa:
+
+```
+! C:\Program Files\Docker\Docker\resources\bin\kubectl.exe is version 1.32.2,
+  which may have incompatibilities with Kubernetes 1.35.1.
+```
+
+O script não usa mais esse. Ele prefere o binário casado que o minikube guarda em
+`~/.minikube/cache/windows/amd64/v<versão>/kubectl.exe` (criado por um `minikube kubectl -- version`),
+e **compara cliente com servidor na fase 1**, falhando o passo se o minor divergir. A seleção é uma
+função de shell chamada `kubectl`, então nenhum ponto de chamada precisou mudar.
+
+Isso é **hipótese para o fracasso dos túneis**, não medição: `port-forward` trocou de transporte
+(SPDY → WebSocket) justamente nessa faixa de versões, e os dois túneis da rodada de 2026-12-05
+falharam com recusa limpa em 33 s. As portas dos Services foram conferidas e estão certas
+(`fiapx-web` 80, `s3` 9090), então não era alvo errado. A próxima rodada decide — e agora ela
+**guarda o `stderr` do `port-forward`** e imprime `endpoints`+`svc` na falha, em vez de mandar tudo
+para `/dev/null` como fazia.
 
 ## O engine do Docker, e por que a fase 0 existe
 

@@ -19,6 +19,23 @@ DOCKER_DESKTOP="${DOCKER_DESKTOP:-C:/Program Files/Docker/Docker/Docker Desktop.
 DOCKER_WAIT="${DOCKER_WAIT:-360}"
 LOG="${LOG:-$ROOT/.b1-cluster-run-$(date +%Y%m%d-%H%M%S).log}"
 
+# O kubectl que vence no PATH e o do Docker Desktop, v1.32.2, contra um cluster v1.35.1 -
+# tres minors alem da janela suportada de +-1. O proprio minikube avisa disso no start, e
+# port-forward foi justamente o subsistema que trocou de transporte (SPDY -> WebSocket)
+# nessa faixa. O minikube guarda o binario casado no cache dele; prefira sempre esse.
+KUBECTL_BIN="${KUBECTL_BIN:-}"
+if [[ -z "$KUBECTL_BIN" ]]; then
+  KUBECTL_BIN="$(ls -1d "$HOME"/.minikube/cache/windows/amd64/v*/kubectl.exe 2>/dev/null | sort -V | tail -1)"
+fi
+if [[ -z "$KUBECTL_BIN" || ! -f "$KUBECTL_BIN" ]]; then
+  KUBECTL_BIN="$(command -v kubectl 2>/dev/null || true)"
+fi
+if [[ -z "$KUBECTL_BIN" ]]; then
+  echo "nao achei kubectl algum; abortando" >&2
+  exit 1
+fi
+kubectl() { "$KUBECTL_BIN" "$@"; }
+
 HELM="${HELM:-}"
 if [[ -z "$HELM" ]]; then
   if command -v helm >/dev/null 2>&1; then HELM="helm"
@@ -51,17 +68,32 @@ host_path() {
 PF_PIDS=()
 start_port_forward() {
   local svc="$1" lport="$2" rport="$3"
-  kubectl port-forward -n "$NS" "svc/$svc" "$lport:$rport" >/dev/null 2>&1 &
-  PF_PIDS+=("$!")
+  # A saida do port-forward ia para /dev/null e a rodada de 2026-12-05 falhou SEM deixar o
+  # motivo - 33 s de recusa limpa e nenhuma mensagem. Guardar o stderr e o que torna o
+  # proximo fracasso diagnosticavel em vez de um novo ciclo as cegas.
+  local errlog="${TMPDIR:-/tmp}/pf-$svc.err"
+  : > "$errlog"
+  kubectl port-forward -n "$NS" "svc/$svc" "$lport:$rport" >>"$errlog" 2>&1 &
+  local pf=$!
+  PF_PIDS+=("$pf")
   local i
   for i in $(seq 1 30); do
     if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$lport/"; then
       log "  tunel aberto: 127.0.0.1:$lport -> $svc:$rport"
       return 0
     fi
+    if ! kill -0 "$pf" 2>/dev/null; then
+      fail "o port-forward de $svc morreu depois de ${i}s; saida:"
+      head -10 "$errlog" | sed 's/^/      /'
+      return 1
+    fi
     sleep 1
   done
-  fail "o tunel nao abriu para $svc em 127.0.0.1:$lport"
+  fail "o tunel nao abriu para $svc em 127.0.0.1:$lport; saida do port-forward:"
+  head -10 "$errlog" | sed 's/^/      /'
+  echo "      --- o Service tem endpoint pronto? ---"
+  kubectl get endpoints -n "$NS" "$svc" 2>&1 | sed 's/^/      /'
+  kubectl get svc -n "$NS" "$svc" 2>&1 | sed 's/^/      /'
   return 1
 }
 stop_port_forwards() {
@@ -115,6 +147,7 @@ section "CONTEXTO"
 log "root ......: $ROOT"
 log "log .......: $LOG"
 log "helm ......: $HELM"
+log "kubectl ...: $KUBECTL_BIN"
 log "clipes ....: $CLIPS_DIR"
 log "memoria host antes: $(host_mem)"
 log "processos Code ...: $(code_procs)"
@@ -130,6 +163,12 @@ section "1. SUBIR O CLUSTER"
 log "minikube start..."
 if $TO minikube start; then log "cluster de pe"; else fail "minikube start"; log "sem cluster nao ha o que medir; abortando"; exit 1; fi
 kubectl wait --for=condition=Ready node --all --timeout=180s || fail "no nao ficou Ready"
+CLI_V="$(kubectl version --client -o json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).clientVersion.gitVersion)}catch(e){console.log("?")}})')"
+SRV_V="$(kubectl version -o json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).serverVersion.gitVersion)}catch(e){console.log("?")}})')"
+log "kubectl $CLI_V contra servidor $SRV_V"
+if [[ "${CLI_V%.*}" != "${SRV_V%.*}" ]]; then
+  fail "versao do kubectl ($CLI_V) nao casa com a do cluster ($SRV_V) - port-forward e o primeiro a quebrar"
+fi
 log "memoria host com o cluster de pe: $(host_mem)"
 kubectl get node -o custom-columns='NO:.metadata.name,ALOCAVEL_MEM:.status.allocatable.memory,ALOCAVEL_CPU:.status.allocatable.cpu'
 
@@ -206,11 +245,22 @@ kubectl get pods -n "$NS" --field-selector=status.phase=Pending -o wide 2>/dev/n
 kubectl get events -n "$NS" -o json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const t=process.argv[1];const h=(JSON.parse(s).items||[]).filter(e=>(e.lastTimestamp||"")>=t&&/insufficient|FailedScheduling/i.test((e.reason||"")+" "+(e.message||"")));if(!h.length){console.log("  nenhum evento de escalonamento nesta rodada")}else{for(const e of h)console.log("  "+e.lastTimestamp+"  "+e.reason+"  "+e.message)}}catch(err){console.log("  (nao deu para ler os eventos)")}})' "$RUN_START"
 
 section "5. PORTAO DO B1: TABELA DE MEMORIA POR POD"
-log "esperando o metrics-server ter amostra..."
-for i in $(seq 1 30); do
-  if kubectl top pods -n "$NS" >/dev/null 2>&1; then log "  metrics-server respondendo (${i}x5s)"; break; fi
+# "metrics-server respondendo" NAO e "metrics-server com amostra de todos". Em 2026-12-04 e
+# de novo em 2026-12-05 a tabela saiu incompleta porque a leitura veio segundos depois do
+# rollout: top pods so lista quem ja tem amostra, e os pods novos ficam de fora em silencio.
+log "esperando amostra de TODOS os pods e do no..."
+ESPERADOS=$(kubectl get pods -n "$NS" --field-selector=status.phase=Running --no-headers 2>/dev/null | wc -l | tr -d ' ')
+for i in $(seq 1 36); do
+  AMOSTRADOS=$(kubectl top pods -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')
+  if [[ "${AMOSTRADOS:-0}" -ge "${ESPERADOS:-0}" ]] && kubectl top node >/dev/null 2>&1; then
+    log "  completo: $AMOSTRADOS/$ESPERADOS pods e o no (${i}x5s)"
+    break
+  fi
   sleep 5
 done
+if [[ "${AMOSTRADOS:-0}" -lt "${ESPERADOS:-0}" ]]; then
+  fail "metrics-server so tem $AMOSTRADOS de $ESPERADOS pods depois de 180s; a tabela sai incompleta"
+fi
 echo
 echo "--- kubectl top pods ---"
 kubectl top pods -n "$NS" --sort-by=memory || fail "kubectl top pods"
