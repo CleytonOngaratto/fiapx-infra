@@ -11,6 +11,7 @@ NS="${NS:-default}"
 SPA_PORT="${SPA_PORT:-8081}"
 S3_PORT="${S3_PORT:-9090}"
 OWNER="${OWNER:-rm368677}"
+OWNER_PASSWORD="${OWNER_PASSWORD:-segredo123}"
 DRAIN_CLIPS="${DRAIN_CLIPS:-10}"
 CLIPS_DIR="${CLIPS_DIR:-$ROOT/demo-clips}"
 LOAD_IMAGES="${LOAD_IMAGES:-fiapx/video-api:dev fiapx/video-processor:dev fiapx/notifier:dev fiapx/web:dev}"
@@ -180,6 +181,9 @@ kubectl get node -o custom-columns='NO:.metadata.name,ALOCAVEL_MEM:.status.alloc
 section "2. PLATAFORMA"
 log "criando o Secret..."
 bash "$ROOT/fiapx-infra/scripts/create-platform-secret.sh" || fail "create-platform-secret.sh"
+log "criando o Secret das chaves do JWT..."
+KUBECTL_BIN="$KUBECTL_BIN" bash "$ROOT/fiapx-infra/scripts/create-jwt-keys-secret.sh" \
+  || fail "create-jwt-keys-secret.sh"
 for m in postgres rabbitmq redis s3mock mailpit; do
   kubectl apply -n "$NS" -f "$(host_path "$ROOT/fiapx-infra/k8s/$m.yaml")" || fail "apply $m"
 done
@@ -356,9 +360,35 @@ section "6. DRENAGEM DO ACERVO (2a metade do spike 4)"
 log "abrindo os tuneis para o host..."
 start_port_forward fiapx-web "$SPA_PORT" 80
 start_port_forward s3 "$S3_PORT" 9090
+log "aplicando o ciclo de vida nos buckets (configuracao demonstravel; o S3Mock NAO a aplica)..."
+ENDPOINT_URL="http://127.0.0.1:$S3_PORT" bash "$ROOT/fiapx-infra/scripts/apply-bucket-lifecycle.sh" \
+  || fail "apply-bucket-lifecycle.sh"
 API="http://127.0.0.1:$SPA_PORT/api"
 log "api pelo proxy da SPA: $API"
-API_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H "X-Owner-Id: $OWNER" "$API/videos")"
+# register DUAS vezes: a 1a cria (ou acha, se o PVC guardou app_user de uma rodada anterior) e
+# a 2a tem de devolver 409 sem abortar. Assim os dois ramos se provam numa passada so, em vez
+# de depender da ordem entre rodadas. Sem este passo, a 1a rodada depois do B2 - e todo
+# minikube delete, e todo clone novo - comecaria com app_user vazia e o login devolveria 401,
+# cancelando a drenagem inteira.
+REG1="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$API/auth/register" \
+  -H 'Content-Type: application/json' \
+  --data "{\"username\":\"$OWNER\",\"email\":\"$OWNER@fiap.com.br\",\"password\":\"$OWNER_PASSWORD\"}")"
+REG2="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$API/auth/register" \
+  -H 'Content-Type: application/json' \
+  --data "{\"username\":\"$OWNER\",\"email\":\"$OWNER@fiap.com.br\",\"password\":\"$OWNER_PASSWORD\"}")"
+log "register de $OWNER: 1a=$REG1 2a=$REG2 (esperado: 201 ou 409, depois 409)"
+if [[ ! "$REG1" =~ ^(201|409)$ ]]; then fail "1o register devolveu $REG1"; fi
+if [[ "$REG2" != "409" ]]; then fail "2o register devolveu $REG2, e nao o 409 do indice unico"; fi
+
+TOKEN="$(curl -s --max-time 30 -X POST "$API/auth/login" \
+  -H 'Content-Type: application/json' \
+  --data "{\"username\":\"$OWNER\",\"password\":\"$OWNER_PASSWORD\"}" | json_field accessToken)"
+if [[ -z "$TOKEN" ]]; then
+  fail "login de $OWNER nao devolveu accessToken; sem token nada da API responde"
+else
+  log "login ok: accessToken de ${#TOKEN} bytes"
+fi
+API_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H "Authorization: Bearer $TOKEN" "$API/videos")"
 API_RC=$?
 log "GET $API/videos -> http=${API_CODE:-?} curl=$API_RC"
 # Exigir 2xx, nao so "respondeu": um 405 aqui significa imagem velha no no, e deixar passar
@@ -366,7 +396,7 @@ log "GET $API/videos -> http=${API_CODE:-?} curl=$API_RC"
 if [[ "$API_RC" != "0" ]] || [[ ! "${API_CODE:-000}" =~ ^2[0-9][0-9]$ ]]; then
   fail "GET $API/videos nao devolveu 2xx (http=${API_CODE:-?}, curl=$API_RC); drenagem cancelada"
   echo "      --- o que o curl ve ---"
-  curl -sv --max-time 30 -H "X-Owner-Id: $OWNER" "$API/videos" 2>&1 | head -25 | sed 's/^/      /'
+  curl -sv --max-time 30 -H "Authorization: Bearer $TOKEN" "$API/videos" 2>&1 | head -25 | sed 's/^/      /'
   echo "      --- o nginx da SPA reclama de que? ---"
   kubectl logs -n "$NS" -l app=fiapx-web --tail=15 2>&1 | sed 's/^/      /'
 else
@@ -377,7 +407,7 @@ else
   for f in "${FILES[@]}"; do
     base=$(basename "$f")
     resp=$(curl -s --max-time 60 -X POST "$API/videos" \
-      -H 'Content-Type: application/json' -H "X-Owner-Id: $OWNER" \
+      -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" \
       --data "{\"filename\":\"$base\",\"contentType\":\"video/mp4\"}")
     vid=$(printf '%s' "$resp" | json_field videoId)
     url=$(printf '%s' "$resp" | json_field uploadUrl)
@@ -385,7 +415,7 @@ else
     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 300 -X PUT "$url" \
       -H 'Content-Type: video/mp4' --data-binary "@$(host_path "$f")")
     if [[ "$code" != "200" ]]; then fail "PUT de $base devolveu $code"; continue; fi
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST "$API/videos/$vid/complete" -H "X-Owner-Id: $OWNER")
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 -X POST "$API/videos/$vid/complete" -H "Authorization: Bearer $TOKEN")
     if [[ "$code" != "202" ]]; then fail "complete de $base devolveu $code"; continue; fi
     IDS+=("$vid")
     log "  enfileirado $base -> $vid"
@@ -402,7 +432,7 @@ else
   log "medindo drenagem (limite 30 min)..."
   T_DRAIN=$(date +%s)
   for i in $(seq 1 180); do
-    done_n=$(curl -s --max-time 30 -H "X-Owner-Id: $OWNER" "$API/videos" | count_terminal)
+    done_n=$(curl -s --max-time 30 -H "Authorization: Bearer $TOKEN" "$API/videos" | count_terminal)
     if [[ "$((i % 6))" = "1" ]]; then log "  t+$(( $(date +%s)-T_DRAIN ))s: $done_n/${#IDS[@]} terminais"; fi
     if [[ "${#IDS[@]}" -gt 0 ]] && [[ "$done_n" -ge "${#IDS[@]}" ]]; then break; fi
     sleep 10
@@ -411,7 +441,7 @@ else
   echo "########## DRENAGEM: $(( $(date +%s)-T_DRAIN ))s para ${#IDS[@]} clipes"
   echo
   echo "--- estado final desta rodada ---"
-  curl -s --max-time 30 -H "X-Owner-Id: $OWNER" "$API/videos" \
+  curl -s --max-time 30 -H "Authorization: Bearer $TOKEN" "$API/videos" \
     | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const want=new Set(process.argv[1].split(",").filter(Boolean));for(const v of JSON.parse(s))if(want.has(v.videoId))console.log([v.status.padEnd(16),String(v.frameCount??"-").padStart(6),v.filename].join(" "))}catch(e){console.log(s)}})' "$IDS_CSV"
   echo
   echo "--- replicas ao fim ---"
