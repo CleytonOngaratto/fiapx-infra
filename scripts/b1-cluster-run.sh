@@ -12,6 +12,7 @@ SPA_PORT="${SPA_PORT:-8081}"
 S3_PORT="${S3_PORT:-9090}"
 OWNER="${OWNER:-rm368677}"
 OWNER_PASSWORD="${OWNER_PASSWORD:-segredo123}"
+INTRUDER="${INTRUDER:-rm999999}"
 DRAIN_CLIPS="${DRAIN_CLIPS:-10}"
 CLIPS_DIR="${CLIPS_DIR:-$ROOT/demo-clips}"
 LOAD_IMAGES="${LOAD_IMAGES:-fiapx/video-api:dev fiapx/video-processor:dev fiapx/notifier:dev fiapx/web:dev}"
@@ -196,10 +197,25 @@ section "3. CONFERIR A PLATAFORMA (nao confiar em Ready)"
 # O readiness do s3 e tcpSocket: o socket abre com a aplicacao travada, entao o pod fica
 # Ready 1/1 sem responder HTTP. O unico instrumento honesto e uma requisicao de verdade.
 log "s3 responde HTTP de dentro do proprio pod?"
-if kubectl exec -n "$NS" deploy/s3 -- wget -qO- --timeout=20 http://127.0.0.1:9090/ >/dev/null 2>&1; then
-  log "  OK: s3 respondeu"
-else
-  fail "s3 esta Ready e NAO responde HTTP (sintoma classico de host paginando)"
+# Retenta de proposito, medido em 2026-12-08: no PRIMEIRO request contra um store QUENTE o
+# S3Mock enumera o acervo persistido antes de responder ("Loading existing bucket ... key ..."
+# para cada objeto do PVC). Uma tentativa de 20s deu falso negativo com o servidor vivo - o
+# request chegou (thread nio-9090-exec-3) e a carga terminou 12s DEPOIS de o probe desistir.
+S3_HTTP_OK=0
+for tentativa in 1 2 3; do
+  if kubectl exec -n "$NS" deploy/s3 -- wget -qO- --timeout=30 http://127.0.0.1:9090/ >/dev/null 2>&1; then
+    log "  OK: s3 respondeu na tentativa $tentativa"
+    S3_HTTP_OK=1
+    break
+  fi
+  log "  tentativa $tentativa sem resposta em 30s; o store pode estar sendo enumerado"
+done
+if [[ "$S3_HTTP_OK" != "1" ]]; then
+  # Duas causas distintas, e a mensagem nao deve escolher uma: host paginando (o S3Mock leva
+  # 110x mais para inicializar e a sonda tcpSocket abre o socket com a aplicacao travada) OU
+  # enumeracao lenta de um acervo grande no PVC. O log abaixo desempata: se houver linhas
+  # "Loading existing bucket", ele estava trabalhando, nao travado.
+  fail "s3 esta Ready e nao respondeu HTTP em 3 tentativas de 30s"
   kubectl logs -n "$NS" deploy/s3 --tail=15
 fi
 log "root folder do s3 (tem de ser /s3mockroot, nao temp-dir):"
@@ -261,6 +277,26 @@ for img in $LOAD_IMAGES; do
   fi
 done
 
+# Carregar mexe no ARMAZENAMENTO do no e nao troca o container que ja roda: com o pod template
+# inalterado o Helm nao reinicia nada e o kubelet mantem o antigo. Medido 2026-12-06: as quatro
+# imagens entraram no no, o ReplicaSet seguiu 5fdcc499b e a API continuou respondendo 405.
+#
+# E este bloco vem ANTES do helm de proposito, medido em 2026-12-08: o `video-processor` tinha um
+# pod em CrashLoopBackOff de 47h (restante do experimento de build no no), e como o template nao
+# muda - mesma tag :dev, pullPolicy IfNotPresent - o Helm nao cria ReplicaSet novo e o
+# `--wait` fica esperando um pod que nunca ficara pronto: gastou 11 min e saiu em
+# `UPGRADE FAILED: context deadline exceeded`. O restart aqui resolve em ~90s e o helm seguinte
+# encontra pod pronto. Em cluster novo o `get deploy` vem vazio e o laco nao faz nada.
+for img in "${RECARREGADAS[@]:-}"; do
+  [[ -z "$img" ]] && continue
+  alvos=$(kubectl get deploy -n "$NS" -o json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const img=process.argv[1];const r=[];for(const d of JSON.parse(s).items){const t=d.spec.template.spec;const cs=[...(t.containers||[]),...(t.initContainers||[])];if(cs.some(c=>c.image===img))r.push(d.metadata.name)}console.log(r.join(" "))}catch(e){console.log("")}})' "$img")
+  for d in $alvos; do
+    log "reiniciando deploy/$d (usa $img, recem-carregada)"
+    kubectl rollout restart -n "$NS" "deploy/$d" >/dev/null 2>&1 || fail "rollout restart de $d"
+    kubectl rollout status -n "$NS" "deploy/$d" --timeout=240s || fail "rollout de $d apos recarregar $img"
+  done
+done
+
 section "4. SERVICOS"
 # Sem --atomic de proposito nesta primeira instalacao: --atomic faz rollback e APAGA a
 # evidencia de por que falhou. O rollback tem teste proprio na fase 7.
@@ -281,19 +317,6 @@ helm_install video-api "$ROOT/fiapx-services/charts/video-api" \
 helm_install video-processor "$ROOT/fiapx-services/charts/video-processor"
 helm_install notifier "$ROOT/fiapx-services/charts/notifier"
 helm_install fiapx-web "$ROOT/fiapx-web/charts/fiapx-web"
-
-# Carregar mexe no ARMAZENAMENTO do no e nao troca o container que ja roda: com o pod template
-# inalterado o Helm nao reinicia nada e o kubelet mantem o antigo. Medido 2026-12-06: as quatro
-# imagens entraram no no, o ReplicaSet seguiu 5fdcc499b e a API continuou respondendo 405.
-for img in "${RECARREGADAS[@]:-}"; do
-  [[ -z "$img" ]] && continue
-  alvos=$(kubectl get deploy -n "$NS" -o json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const img=process.argv[1];const r=[];for(const d of JSON.parse(s).items){const t=d.spec.template.spec;const cs=[...(t.containers||[]),...(t.initContainers||[])];if(cs.some(c=>c.image===img))r.push(d.metadata.name)}console.log(r.join(" "))}catch(e){console.log("")}})' "$img")
-  for d in $alvos; do
-    log "reiniciando deploy/$d (usa $img, recem-carregada)"
-    kubectl rollout restart -n "$NS" "deploy/$d" >/dev/null 2>&1 || fail "rollout restart de $d"
-    kubectl rollout status -n "$NS" "deploy/$d" --timeout=240s || fail "rollout de $d apos recarregar $img"
-  done
-done
 
 # O instrumento que faltava: o que o container esta REALMENTE executando. Em 2026-12-06 o
 # load e o rollout sairam ambos com sucesso e o pod seguiu no codigo velho - 405 em GET
@@ -388,6 +411,7 @@ if [[ -z "$TOKEN" ]]; then
 else
   log "login ok: accessToken de ${#TOKEN} bytes"
 fi
+
 API_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H "Authorization: Bearer $TOKEN" "$API/videos")"
 API_RC=$?
 log "GET $API/videos -> http=${API_CODE:-?} curl=$API_RC"
@@ -400,6 +424,44 @@ if [[ "$API_RC" != "0" ]] || [[ ! "${API_CODE:-000}" =~ ^2[0-9][0-9]$ ]]; then
   echo "      --- o nginx da SPA reclama de que? ---"
   kubectl logs -n "$NS" -l app=fiapx-web --tail=15 2>&1 | sed 's/^/      /'
 else
+  # Verificacao 10 do B2: o 403 do BOLA pelo caminho do navegador. O teste BDD ja prova isto em
+  # build; aqui prova-se que o proxy da SPA nao alarga o acesso e que o `sub` do token e que manda.
+  # Com o X-Owner-Id do B1 este bloco passaria dando 200, que era exatamente a vulnerabilidade.
+  curl -s -o /dev/null --max-time 30 -X POST "$API/auth/register" \
+    -H 'Content-Type: application/json' \
+    --data "{\"username\":\"$INTRUDER\",\"email\":\"$INTRUDER@fiap.com.br\",\"password\":\"$OWNER_PASSWORD\"}"
+  INTRUDER_TOKEN="$(curl -s --max-time 30 -X POST "$API/auth/login" \
+    -H 'Content-Type: application/json' \
+    --data "{\"username\":\"$INTRUDER\",\"password\":\"$OWNER_PASSWORD\"}" | json_field accessToken)"
+  if [[ -z "$INTRUDER_TOKEN" ]]; then
+    fail "login do intruso $INTRUDER nao devolveu token; o 403 do BOLA nao pode ser medido"
+  else
+    BOLA_RESP="$(curl -s --max-time 60 -X POST "$API/videos" \
+      -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" \
+      --data '{"filename":"bola-probe.mp4","contentType":"video/mp4"}')"
+    BOLA_VID="$(printf '%s' "$BOLA_RESP" | json_field videoId)"
+    if [[ -z "$BOLA_VID" ]]; then
+      fail "nao consegui criar o video do dono para medir o BOLA: $BOLA_RESP"
+    else
+      BOLA_DL="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 \
+        -H "Authorization: Bearer $INTRUDER_TOKEN" "$API/videos/$BOLA_VID/download")"
+      BOLA_CP="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST \
+        -H "Authorization: Bearer $INTRUDER_TOKEN" "$API/videos/$BOLA_VID/complete")"
+      log "BOLA pelo proxy da SPA: $INTRUDER pedindo video de $OWNER -> download=$BOLA_DL complete=$BOLA_CP (esperado 403 e 403)"
+      [[ "$BOLA_DL" == "403" ]] || fail "download de outro dono devolveu $BOLA_DL, e nao 403"
+      [[ "$BOLA_CP" == "403" ]] || fail "complete de outro dono devolveu $BOLA_CP, e nao 403"
+      BOLA_ANON="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$API/videos/$BOLA_VID/download")"
+      log "e sem token nenhum -> $BOLA_ANON (esperado 401)"
+      [[ "$BOLA_ANON" == "401" ]] || fail "download sem token devolveu $BOLA_ANON, e nao 401"
+      # O controle que da sentido aos tres acima: o DONO nao pode levar 403 no proprio video.
+      # Sem esta linha, uma regra que negasse todo mundo passaria nas assercoes anteriores.
+      # 400 aqui e o esperado e esta certo - o objeto nao foi enviado ao S3, so registrado.
+      BOLA_OWNER="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST \
+        -H "Authorization: Bearer $TOKEN" "$API/videos/$BOLA_VID/complete")"
+      log "  controle: o DONO no mesmo complete -> $BOLA_OWNER (qualquer coisa menos 403)"
+      [[ "$BOLA_OWNER" != "403" ]] || fail "o proprio dono levou 403: a regra nega todos, nao discrimina posse"
+    fi
+  fi
   mapfile -t FILES < <(ls "$CLIPS_DIR"/*.mp4 2>/dev/null | head -n "$DRAIN_CLIPS")
   log "${#FILES[@]} clipes para enfileirar"
   IDS=()
