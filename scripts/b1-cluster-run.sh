@@ -14,6 +14,8 @@ OWNER="${OWNER:-rm368677}"
 OWNER_PASSWORD="${OWNER_PASSWORD:-segredo123}"
 INTRUDER="${INTRUDER:-rm999999}"
 DRAIN_CLIPS="${DRAIN_CLIPS:-10}"
+GATE_CLIPS="${GATE_CLIPS:-20}"
+GATE_KILL_AFTER="${GATE_KILL_AFTER:-3}"
 CLIPS_DIR="${CLIPS_DIR:-$ROOT/demo-clips}"
 LOAD_IMAGES="${LOAD_IMAGES:-fiapx/video-api:dev fiapx/video-processor:dev fiapx/notifier:dev fiapx/web:dev}"
 RUN_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -148,6 +150,27 @@ ensure_docker() {
 
 json_field() {
   node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const o=JSON.parse(s);console.log(o[process.argv[1]]??"")}catch(e){console.log("")}})' "$1"
+}
+
+# `rabbitmqctl -q` reduz mensagem informativa mas NAO suprime o cabecalho da tabela - quem faz
+# isso e `-s` ou `--no-table-headers` (man rabbitmqctl, docs 4.4) -, entao o filtro e pelo NOME
+# da fila e nao pela posicao da linha. Sem `-p`, lista o vhost `/`, que e o que os 3 servicos
+# usam. Devolve VAZIO quando a fila nao existe ou quando o exec falhou, e quem chama tem de
+# tratar vazio como falha: instrumento quebrado que responde "0" le exatamente como "DLQ vazia".
+queue_stat() {
+  local queue="$1" coluna="$2" saida valor
+  saida="$(kubectl exec -n "$NS" deploy/rabbitmq -- rabbitmqctl -q list_queues name "$coluna" 2>&1 \
+    | tr -d '\r')"
+  valor="$(printf '%s\n' "$saida" | awk -v q="$queue" '$1 == q { print $2 }')"
+  # O diagnostico vai para o stderr, que o exec do topo funde no log: em $(...) o fd 1 e o cano
+  # da captura, entao escrever em 1 contaminaria o valor lido. Sem este bloco nao da para
+  # distinguir "fila ausente" de "kubectl exec falhou", que e a distincao que o runbook manda
+  # fazer - e foi o que aconteceu em 2026-12-20, com o stderr indo para /dev/null.
+  if [[ -z "$valor" ]]; then
+    log "  queue_stat($queue, $coluna) veio vazio; saida bruta do broker:" >&2
+    printf '%s\n' "$saida" | head -15 | sed 's/^/      /' >&2
+  fi
+  printf '%s' "$valor"
 }
 
 section "CONTEXTO"
@@ -513,6 +536,185 @@ else
   echo "--- HPA apos a carga (aqui a metrica ja teve tempo de chegar) ---"
   kubectl get hpa -n "$NS" 2>/dev/null
 fi
+
+section "6.5 PORTAO DO B3: o worker morre no meio e nenhum video se perde"
+# A fase inteira numa funcao para poder sair por `return` nas guardas: aninhar if/else aqui
+# deixaria o corpo com quatro niveis de indentacao e esconderia o fluxo.
+b3_gate() {
+  local dlqs=(video.submitted.dlq video.results.dlq video.failed.notifications.dlq)
+  local antes=() pool=() enviados=() ids=()
+  local i q d f base resp vid url code
+  local killed=0 unacked="" antigo="" novo=""
+
+  if [[ -z "${TOKEN:-}" ]] || [[ ! "${API_CODE:-000}" =~ ^2[0-9][0-9]$ ]]; then
+    fail "a fase 6 nao deixou API 2xx com token; o portao do B3 nao pode ser medido"
+    return 1
+  fi
+
+  # 20 ENVIOS sobre 10 arquivos, de proposito: o portao mede 20 MENSAGENS, nao 20 arquivos. As
+  # chaves do S3 sao videos/{owner}/{videoId}/source.{ext} e zips/{owner}/{videoId}/frames.zip
+  # - por videoId, nunca por filename -, entao repetir o arquivo nao colide. O long01 fica de
+  # fora: 12 MB e 90 s inflariam o upload sem medir nada a mais.
+  mapfile -t pool < <(ls "$CLIPS_DIR"/clip*.mp4 2>/dev/null)
+  if [[ "${#pool[@]}" -eq 0 ]]; then
+    fail "nenhum clip*.mp4 em $CLIPS_DIR; o portao do B3 nao tem acervo"
+    return 1
+  fi
+  log "acervo: ${#pool[@]} arquivos para $GATE_CLIPS envios"
+
+  # Retrato ANTES: o PVC do rabbitmq sobrevive entre rodadas, entao mensagem morta numa rodada
+  # passada apareceria como falha desta. A assercao continua ABSOLUTA, porque o portao diz "DLQ
+  # vazia" e residuo tambem e estado errado do sistema; este retrato e o que faz a falha se
+  # explicar sozinha em vez de virar misterio no meio de 500 linhas de log.
+  log "DLQ antes da fase:"
+  for q in "${dlqs[@]}"; do
+    d="$(queue_stat "$q" messages)"
+    antes+=("$d")
+    log "  $q = ${d:-<fila ausente ou instrumento mudo>}"
+  done
+
+  local t_fase
+  t_fase=$(date +%s)
+  for ((i = 0; i < GATE_CLIPS; i++)); do
+    f="${pool[$((i % ${#pool[@]}))]}"
+    base="$(basename "$f")"
+    resp=$(curl -s --max-time 60 -X POST "$API/videos" \
+      -H 'Content-Type: application/json' -H "Authorization: Bearer $TOKEN" \
+      --data "{\"filename\":\"$base\",\"contentType\":\"video/mp4\"}")
+    vid=$(printf '%s' "$resp" | json_field videoId)
+    url=$(printf '%s' "$resp" | json_field uploadUrl)
+    if [[ -z "$vid" ]] || [[ -z "$url" ]]; then fail "POST /videos de $base: $resp"; continue; fi
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 300 -X PUT "$url" \
+      -H 'Content-Type: video/mp4' --data-binary "@$(host_path "$f")")
+    if [[ "$code" != "200" ]]; then fail "PUT de $base devolveu $code"; continue; fi
+    enviados+=("$vid")
+  done
+  log "upload: $(($(date +%s) - t_fase))s para ${#enviados[@]} objetos"
+
+  # Os `complete` vao em RAJADA, depois de todos os uploads, e e isto que faz o portao medir
+  # alguma coisa. Medido 2026-12-06: o PUT custa ~4,6 s por clipe (46 s para 10) e a extracao
+  # ~2 s (22 s para 10). Publicando dentro do laco de upload, a fila nunca acumula - o worker
+  # drena no ritmo em que e alimentado e fica ocioso entre mensagens -, e matar o pod viraria
+  # moeda ao ar: metade das vezes ele morreria sem nada em voo, e o portao daria verde sem
+  # exercitar reentrega nenhuma. O `complete` e so escrita no banco mais publish, entao os 20
+  # entram na fila em poucos segundos e ha backlog garantido durante a drenagem.
+  local t_pub
+  t_pub=$(date +%s)
+  for vid in "${enviados[@]:-}"; do
+    [[ -z "$vid" ]] && continue
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 \
+      -X POST "$API/videos/$vid/complete" -H "Authorization: Bearer $TOKEN")
+    if [[ "$code" != "202" ]]; then fail "complete de $vid devolveu $code"; continue; fi
+    ids+=("$vid")
+  done
+  log "complete em rajada: ${#ids[@]} publicados em $(($(date +%s) - t_pub))s"
+  if [[ "${#ids[@]}" -ne "$GATE_CLIPS" ]]; then
+    fail "so ${#ids[@]} dos $GATE_CLIPS envios chegaram a fila; o portao perdeu base de comparacao"
+  fi
+  if [[ "${#ids[@]}" -eq 0 ]]; then
+    return 1
+  fi
+
+  local ids_csv
+  ids_csv=$(IFS=,; printf '%s' "${ids[*]}")
+  # ESTRITO: so COMPLETED. O count_terminal da fase 6 aceita FAILED tambem, o que serve para
+  # cronometrar drenagem e nao serve a um portao que exige os 20 inteiros. E devolve VAZIO, nao
+  # zero, quando nao consegue ler: instrumento mudo que responde "0" le como "nada pronto".
+  count_status() {
+    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const want=new Set(process.argv[1].split(",").filter(Boolean));const alvo=process.argv[2];console.log(JSON.parse(s).filter(v=>want.has(v.videoId)&&v.status===alvo).length)}catch(e){console.log("")}})' "$ids_csv" "$1"
+  }
+
+  log "drenando e matando o worker no meio (teto de 30 min)..."
+  local t_gate done_n="" failed_n=""
+  t_gate=$(date +%s)
+  for ((i = 1; i <= 360; i++)); do
+    done_n="$(curl -s --max-time 30 -H "Authorization: Bearer $TOKEN" "$API/videos" | count_status COMPLETED)"
+    if [[ "$((i % 12))" -eq 1 ]]; then
+      log "  t+$(($(date +%s) - t_gate))s: ${done_n:-?}/${#ids[@]} em COMPLETED"
+    fi
+    if [[ "$done_n" =~ ^[0-9]+$ ]] && [[ "$done_n" -ge "${#ids[@]}" ]]; then break; fi
+
+    # O kill so acontece com mensagem EM VOO: messages_unacknowledged >= 1 e o que prova que o
+    # pod morreu no meio de uma extracao, e portanto que a mensagem voltou sem ack para o broker
+    # reentregar. Matar com o worker ocioso passaria no portao sem exercitar reentrega alguma.
+    if [[ "$killed" -eq 0 ]] && [[ "$done_n" =~ ^[0-9]+$ ]] \
+       && [[ "$done_n" -ge "$GATE_KILL_AFTER" ]]; then
+      unacked="$(queue_stat video.submitted messages_unacknowledged)"
+      if [[ "$unacked" =~ ^[0-9]+$ ]] && [[ "$unacked" -ge 1 ]]; then
+        antigo="$(kubectl get pods -n "$NS" -l app=video-processor \
+          -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+        [[ -n "$antigo" ]] || fail "nao consegui ler o nome do pod do worker antes do kill"
+        log "  $done_n em COMPLETED e $unacked em voo; matando ${antigo:-o worker}"
+        # --force --grace-period=0 de proposito: o worker trata SIGTERM fechando o canal e o
+        # grace e de 120 s, entao um delete comum o deixaria TERMINAR o clipe e dar ack - isso
+        # mede drenagem de rollout, nao reentrega. SIGKILL deixa a mensagem sem ack e obriga o
+        # broker a reentrega-la ao pod novo, que e o caminho coberto pelo dedup por messageId.
+        if kubectl delete pod -n "$NS" -l app=video-processor \
+             --force --grace-period=0 >/dev/null 2>&1; then
+          killed=1
+        else
+          fail "kubectl delete pod do video-processor falhou; o portao nao foi exercitado"
+        fi
+        # Esperar por NOME de pod novo, e nao `rollout status`: um force delete nao muda a
+        # geracao do Deployment, entao o rollout status pode responder "successfully rolled out"
+        # contra o status velho, antes de o controlador sequer notar a morte.
+        local j
+        for ((j = 0; j < 48; j++)); do
+          novo="$(kubectl get pods -n "$NS" -l app=video-processor \
+            -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[*].ready}{"\n"}{end}' 2>/dev/null \
+            | awk -v velho="$antigo" '$1 != velho && $2 == "true" { print $1; exit }')"
+          [[ -n "$novo" ]] && break
+          sleep 5
+        done
+        if [[ -z "$novo" ]]; then
+          fail "nenhum pod novo do video-processor ficou pronto em 240s depois do kill"
+        else
+          log "  worker novo pronto: $novo"
+        fi
+      fi
+    fi
+    sleep 5
+  done
+  local segundos=$(($(date +%s) - t_gate))
+  failed_n="$(curl -s --max-time 30 -H "Authorization: Bearer $TOKEN" "$API/videos" | count_status FAILED)"
+
+  echo
+  echo "########## PORTAO DO B3: ${done_n:-?}/${#ids[@]} em COMPLETED em ${segundos}s, com o worker morto no meio"
+  echo
+  if [[ "$killed" -ne 1 ]]; then
+    fail "o worker nunca foi morto com mensagem em voo: esta fase virou drenagem comum e NAO mede resiliencia"
+  fi
+  if [[ ! "$done_n" =~ ^[0-9]+$ ]]; then
+    fail "nao consegui ler o estado dos videos ao fim do portao do B3"
+  elif [[ "$done_n" -lt "${#ids[@]}" ]]; then
+    fail "so $done_n dos ${#ids[@]} chegaram a COMPLETED (${failed_n:-?} em FAILED) em ${segundos}s"
+  else
+    log "VEREDITO: os ${#ids[@]} chegaram a COMPLETED mesmo com o worker morto no meio"
+  fi
+
+  echo "--- estado final dos ${#ids[@]} desta fase ---"
+  curl -s --max-time 30 -H "Authorization: Bearer $TOKEN" "$API/videos" \
+    | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const want=new Set(process.argv[1].split(",").filter(Boolean));for(const v of JSON.parse(s))if(want.has(v.videoId))console.log([v.status.padEnd(16),String(v.frameCount??"-").padStart(6),v.filename].join(" "))}catch(e){console.log(s)}})' "$ids_csv"
+
+  echo "--- filas ao fim do portao ---"
+  kubectl exec -n "$NS" deploy/rabbitmq -- \
+    rabbitmqctl -q list_queues name messages_ready messages_unacknowledged messages 2>&1 \
+    | tr -d '\r' | sed 's/^/  /'
+
+  log "DLQ ao fim da fase:"
+  for i in "${!dlqs[@]}"; do
+    q="${dlqs[$i]}"
+    d="$(queue_stat "$q" messages)"
+    if [[ ! "$d" =~ ^[0-9]+$ ]]; then
+      fail "$q: o instrumento nao devolveu numero (fila ausente, ou rabbitmqctl mudo); 'DLQ vazia' NAO foi medido"
+    elif [[ "$d" -ne 0 ]]; then
+      fail "$q tem $d mensagem(ns) morta(s); antes desta fase tinha ${antes[$i]:-?}"
+    else
+      log "  $q = 0"
+    fi
+  done
+}
+b3_gate
 
 section "7. EXTRA: o rollback do helm sobrevive?"
 # Imagem inexistente de proposito: --atomic tem de reverter para a revisao anterior e

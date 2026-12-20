@@ -18,6 +18,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Só sintaxe: `bash -n` não vê aspas faltando, variável não citada nem erro de lógica.
+      # Está aqui porque o `b1-cluster-run.sh` não roda nem na CI nem na máquina de quem o
+      # edita — a suíte e o cluster não cabem juntos aqui —, então até este passo um `fi` a
+      # menos só aparecia no meio de uma rodada de cluster de 10 minutos.
+      - name: Validate shell scripts
+        run: find . -name '*.sh' -print0 | xargs -0 -n1 bash -n
+
       # Pega erro de sintaxe, variável mal interpolada e serviço mal declarado antes do
       # merge. Não sobe nada: resolver o arquivo já é o que falha quando está errado.
       - name: Validate compose file
