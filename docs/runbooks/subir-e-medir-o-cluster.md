@@ -102,6 +102,7 @@ carregar as quatro às cegas — carregar sem comparar esconderia de novo qual e
 | 4 | Os 4 charts com `--wait` e **sem `--atomic`** — rollback apagaria a evidência da falha —, depois `rollout restart` do que recarregou e **asserção do `imageID` do pod** |
 | 5 | **O portão do B1**: espera amostra de **todos** os pods e do nó, depois `top pods`, `top node`, requests/limits e o HPA |
 | 6 | Abre os túneis, enfileira o acervo **pelo proxy da SPA** e cronometra a drenagem (2ª metade do spike 4) |
+| 6.5 | **O portão do B3**: 20 envios, `complete` em rajada, mata o `video-processor` com `--force --grace-period=0` **enquanto há mensagem em voo** e exige os 20 em `COMPLETED` com as **três DLQ em 0** |
 | 7 | Força um upgrade com tag inexistente e verifica se `--atomic` reverteu deixando o serviço de pé |
 | 8 | Para o minikube para devolver memória ao host |
 
@@ -112,7 +113,9 @@ fila. Não é NodePort: ver a seção de 2026-12-04 sobre por que ele não serve
 ## Ler o resultado
 
 Log em `.b1-cluster-run-<data>-<hora>.log` na raiz do projeto. O resumo final diz quantos passos
-falharam; procure a string `FALHOU:`. O número da drenagem sai marcado com `##########`.
+falharam; procure a string `FALHOU:`. Os dois números que importam saem marcados com
+`##########`: **`DRENAGEM`** (fase 6, o tempo do acervo) e **`PORTÃO DO B3`** (fase 6.5, os 20
+com o worker morto no meio).
 
 | Sintoma no log | Causa provável |
 |---|---|
@@ -128,6 +131,10 @@ falharam; procure a string `FALHOU:`. O número da drenagem sai marcado com `###
 | `versao do kubectl (X) nao casa com a do cluster (Y)` | o `kubectl` do `PATH` é o do Docker Desktop; ver a seção do kubectl |
 | `metrics-server so tem N de M pods` | leitura cedo demais; a fase 5 espera até 180 s, e se não completar a tabela sai furada |
 | timeout de exatos 20 s num endereço `192.168.49.x` | **falta de rota**, não serviço fora do ar — ver a seção dos NodePorts |
+| `o worker nunca foi morto com mensagem em voo` | a fila nunca acumulou: confira se os `complete` saíram em rajada **depois** dos uploads, e se `GATE_KILL_AFTER` ficou abaixo de `GATE_CLIPS` |
+| `o instrumento nao devolveu numero` numa DLQ | o `rabbitmqctl` não respondeu ou a fila não existe. **Isto não é "DLQ vazia"** — é "não medido"; a fase reprova de propósito em vez de ler silêncio como zero |
+| uma DLQ com mensagens e `antes desta fase tinha` o mesmo número | **resíduo de rodada anterior**: o PVC do RabbitMQ sobrevive. Investigue o que morreu lá antes de purgar, porque purgar apaga a evidência |
+| `nenhum pod novo do video-processor ficou pronto` | o Deployment não recriou o pod, ou ele não passou no `readinessProbe` em 240 s — veja `kubectl describe` e o log do pod novo |
 
 
 ## O `kubectl` certo não é o do `PATH`
@@ -307,6 +314,31 @@ $ nginx -t --add-host video-api:127.0.0.1 → syntax is ok
 Por isso o script instala `video-api` **antes** de `fiapx-web`. Numa subida a frio o pod da SPA pode
 dar CrashLoop até o CoreDNS responder; o kubelet reinicia e resolve sozinho.
 
+## A outra ordem obrigatória: `video-api` antes de `video-processor`
+
+Esta não dá CrashLoop nem erro nenhum — e é por isso que ela é pior.
+
+O `fiapx.videos` é exchange **`direct`**. Mensagem publicada numa routing key **sem binding** é
+**descartada**, e o `confirmSelect` do publisher **confirma assim mesmo**: publisher confirm garante
+*recebimento pelo broker*, nunca *roteamento para uma fila*. Não sai erro em log algum, nem no
+publisher nem no broker. O evento simplesmente não existe.
+
+Quem declara os três `queueBind` da `video.results` — `video.processing`, `video.processed` e
+`video.failed` — é o **`video-api`**, na partida. Quem **publica** nessas chaves é o
+**`video-processor`**. Se o worker subir primeiro, tudo que ele publicar antes de a API existir some
+em silêncio: a demo mostraria vídeo parado em `QUEUED` para sempre, sem uma linha de erro para seguir.
+
+**Medido em 2026-12-20:** o `b1-cluster-run.sh` instala `video-api` antes de `video-processor`, e o
+`helm_install` usa **`--wait`**. Então isto não é uma *sequência*, é uma **barreira**: a API está de
+pé, com os binds feitos, antes de o worker existir. **Não reordene essas chamadas e não tire o
+`--wait`** achando que é indiferente — é a única coisa que fecha o buraco silencioso acima.
+
+A regra vale para toda chave nova, e não só para estas: **o consumidor de uma routing key entra antes
+do seu produtor.** A contraparte dela, do lado do código, está em
+`fiapx-services/docs/arquitetura/catalogo-de-mensagens.md`: chave nova entra como `queueBind`
+**acrescentado**, nunca como `queueDeclare` alterado — alterar o declare é o que devolve
+`406 PRECONDITION_FAILED`.
+
 ## O que este runbook não faz
 
 - **Não publica imagem em registry.** O caminho 3 do spike 5 precisa de um token com
@@ -315,9 +347,11 @@ dar CrashLoop até o CoreDNS responder; o kubelet reinicia e resolve sozinho.
   decisão sobre pacote público ou `imagePullSecret`.
 - **Não prova expiração de objeto.** O S3Mock aceita e relê `put-bucket-lifecycle-configuration`, mas
   não anota `x-amz-expiration` nem expira nada. O `410 Gone` do download se testa por estado forçado.
-- **Não testa indisponibilidade zero.** O `port-forward` que ele usa para alcançar o cluster fixa
-  num pod só — justamente por isso não serve de instrumento aqui. Esse teste precisa de cliente
-  **dentro** do cluster, passando pelo kube-proxy.
+- **Não testa indisponibilidade zero da API.** A fase 6.5 mata o `video-processor` e prova que
+  **nenhum vídeo se perde** — o que é coisa diferente: ela mede trabalho em fila, não requisição em
+  voo. Para disponibilidade do `video-api` o `port-forward` não serve de instrumento, porque fixa
+  num pod só: matar aquele pod derruba o túnel e parece falha do Service. Esse teste precisa de
+  cliente **dentro** do cluster, passando pelo kube-proxy.
 - **Não deixa o cluster de pé para inspeção.** A fase 8 para o minikube, e **o `minikube stop`
   remove o contexto do kubeconfig** (medido 2026-12-04): depois do script, `kubectl` não tem mais
   para onde apontar. Para inspecionar, rode `minikube start` antes.
