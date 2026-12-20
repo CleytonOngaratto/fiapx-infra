@@ -158,9 +158,19 @@ json_field() {
 # usam. Devolve VAZIO quando a fila nao existe ou quando o exec falhou, e quem chama tem de
 # tratar vazio como falha: instrumento quebrado que responde "0" le exatamente como "DLQ vazia".
 queue_stat() {
-  local queue="$1" coluna="$2"
-  kubectl exec -n "$NS" deploy/rabbitmq -- rabbitmqctl -q list_queues name "$coluna" 2>/dev/null \
-    | tr -d '\r' | awk -v q="$queue" '$1 == q { print $2 }'
+  local queue="$1" coluna="$2" saida valor
+  saida="$(kubectl exec -n "$NS" deploy/rabbitmq -- rabbitmqctl -q list_queues name "$coluna" 2>&1 \
+    | tr -d '\r')"
+  valor="$(printf '%s\n' "$saida" | awk -v q="$queue" '$1 == q { print $2 }')"
+  # O diagnostico vai para o stderr, que o exec do topo funde no log: em $(...) o fd 1 e o cano
+  # da captura, entao escrever em 1 contaminaria o valor lido. Sem este bloco nao da para
+  # distinguir "fila ausente" de "kubectl exec falhou", que e a distincao que o runbook manda
+  # fazer - e foi o que aconteceu em 2026-12-20, com o stderr indo para /dev/null.
+  if [[ -z "$valor" ]]; then
+    log "  queue_stat($queue, $coluna) veio vazio; saida bruta do broker:" >&2
+    printf '%s\n' "$saida" | head -15 | sed 's/^/      /' >&2
+  fi
+  printf '%s' "$valor"
 }
 
 section "CONTEXTO"
