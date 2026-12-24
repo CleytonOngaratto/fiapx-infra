@@ -44,3 +44,19 @@ jobs:
             "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
           tar -xzf /tmp/kubeconform.tar.gz -C /tmp kubeconform
           /tmp/kubeconform -strict -summary k8s/
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.4
+          terraform_wrapper: false
+
+      - name: Check terraform formatting
+        run: terraform -chdir=terraform fmt -check -recursive -diff
+
+      # `-backend=false` e o que mantem este passo honesto: sem backend o init nao procura
+      # state nem credencial, entao a CI le o Terraform do EKS sem poder criar recurso
+      # nenhum - que e exatamente a decisao registrada no ADR-004.
+      - name: Validate terraform
+        run: |
+          terraform -chdir=terraform init -backend=false -input=false
+          terraform -chdir=terraform validate
