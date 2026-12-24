@@ -140,3 +140,10 @@ do lab e cobra ~US$ 2,40/dia contra um orçamento de ~US$ 50.
 A CI lê esse diretório em todo PR — `fmt -check`, `init -backend=false` e `validate`. O
 `-backend=false` é o que mantém o passo honesto: sem backend não há state nem credencial, então a
 validação não tem como criar recurso. O porquê completo está em [`terraform/README.md`](terraform/README.md).
+
+## Entrega — roteiros do vídeo
+
+[`entrega/`](entrega/) tem os dois roteiros do vídeo de apresentação:
+[`roteiro-fala.md`](entrega/roteiro-fala.md), com a narração e a **contagem de palavras medida**
+(861, contra um portão de ≤ 950), e [`roteiro-tela.md`](entrega/roteiro-tela.md), com o que aparece
+em cada tomada, o custo de memória por cena e a escada de recuo se o gravador começar a perder quadro.
