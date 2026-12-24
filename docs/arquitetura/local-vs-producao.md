@@ -49,7 +49,7 @@ escondendo nada no caminho principal.
 |---|---|---|---|---|
 | Credencial do S3 | chave estática `test/test` em Secret | o mock não confere nada | **IRSA** — o pod assume uma role, sem chave guardada | `charts/video-api/templates/secret.yaml` |
 | **O que o lab permitiu** | — | — | **IRSA é impossível no Learner Lab**: `list-open-id-connect-providers` → `[]`, e o edital diz *"You cannot create roles, except service-linked"*. O caminho do EKS cai **na mesma forma de credencial do local** | `PLAN-FASE5.md` §5.9 |
-| Validade da credencial | não expira | — | no lab é **temporária**: morre com a sessão. Medido 2026-12-04: na sessão nova a chave é outra | `PLAN-FASE5.md` §5.9 |
+| Validade da credencial | não expira | — | no lab é **temporária**: morre com a sessão. Medido 2026-12-04: na sessão nova o `PUT` cai em **`403 InvalidAccessKeyId` com o perfil aparentemente certo**, e só volta depois de **reiniciar** a aplicação — o `DefaultCredentialsProvider` lê o `~/.aws/credentials` na partida e guarda | `PLAN-FASE5.md` §5.9 |
 | Segredos no repositório | **nenhum** — Secret criado por script, a partir do ambiente | senha em git é senha vazada; `kind: Secret` é base64, não cifra | Secrets Manager ou Parameter Store, com rotação | `scripts/create-platform-secret.sh` |
 | Identidade do dono do vídeo | **`sub` de um JWT RS256** emitido pelo próprio `video-api` | o RF3 pede login e o `X-Owner-Id` do B1 era forjável por qualquer cliente — a BOLA que a banca da Fase 4 citou | um **IdP gerenciado** emite; a API só verifica por JWKS e não guarda chave privada | `ADR-001`, `ADR-002` no `fiapx-services` |
 | Chave de assinatura | par RSA 2048 **durável em `.secrets/`**, fora de todo repositório, montado como volume em `/deployments/secrets` com `defaultMode: 0440` | PEM em env aparece em `kubectl describe`; `Secret` templatado pelo chart poria a chave privada no Git | Secrets Manager ou Vault, montado por CSI driver, **com rotação automática** | `scripts/create-jwt-keys-secret.sh` |
@@ -57,7 +57,7 @@ escondendo nada no caminho principal.
 | TTL do token | **3600 s, explícito** | o default do SmallRye é **300 s**, medido no bytecode de `smallrye-jwt-build:4.6.4`, e atravessa no meio de uma tomada da demo: o 401 leria como "o app quebrou" | TTL curto (5–15 min) com *refresh token* | `video-api/src/main/resources/application.properties` |
 | Expiração e relógio | o `exp` é conferido **com tolerância de `mp.jwt.verify.clock.skew`, 60 s por default** | medir 401 por expiração com margem menor que esse skew dá verde mentindo — o teste usa 3600 s de folga | igual; e o skew passa a importar de verdade quando emissor e verificador são máquinas diferentes | `TestTokens.expiredBearerFor` |
 | Senha do usuário | **bcrypt** (`BcryptUtil` do Elytron), hash na tabela `app_user`, nunca a senha | o 401 de senha errada e o de usuário inexistente têm a **mesma** mensagem, de propósito: distinguir entrega enumeração de usuários | igual, com custo de bcrypt ajustado ao hardware e política de senha no IdP | `identity/adapter/gateway/BcryptPasswordHasher.java` |
-| E-mail do destinatário | o `notifier` **sintetiza** `ownerId@dominio`, sem consultar nada, enquanto `app_user` guarda um e-mail real que ninguém lê | dívida nomeada: no Mailpit não aparece, numa narração do RF5 é pergunta esperando para ser feita. Fecha no B4, com o destinatário viajando no evento | o destinatário vem no evento ou de um serviço de perfil — nunca do banco de outro serviço | `ADR-001`, seção *Consequências* |
+| E-mail do destinatário | **vem no próprio evento**, como claim `recipientEmail` do JWT, atravessando os três serviços | era dívida nomeada aqui até 2026-12-16: o `notifier` sintetizava `ownerId@dominio` e o `app_user` guardava um e-mail real que ninguém lia. **Fechou no PR #9** (`36af00b`). O endereço derivado **sobrevive como fallback declarado**, porque a fila é persistida e uma mensagem publicada antes do claim ainda chega sem o campo — perder a notificação do RF5 por isso seria pior | igual, ou um serviço de perfil — nunca o banco de outro serviço | `NotifyFailureInteractor.recipientOf` |
 
 **Trade-off declarado, não escondido:** usar chave estática para o S3 é o que o lab permite, **não é o
 certo**. Em conta real isso vira IRSA. Curiosamente o `local-vs-producao` fica *mais* parecido por um
@@ -95,11 +95,12 @@ depende de disciplina aqui — ela é estrutural.
 | Cluster | minikube, 1 nó, 4608 Mi / 4 CPUs | é o ambiente oficial da entrega (G2); EKS é bônus descartável | **EKS** com node group gerenciado e múltiplas AZs | `PLAN-FASE5.md` §7.4 |
 | Volumes | storage class padrão do minikube (disco do nó) | — | **EBS gp3** via CSI, com snapshot | `k8s/*.yaml` |
 | Registro de imagens | GHCR | grátis e **não depende de sessão do lab** | **ECR** | `PLAN-FASE5.md` §9.1 |
-| Escala do worker | **KEDA** pela profundidade da fila **(previsto — B2)** | a métrica certa para trabalho assíncrono é o backlog, não a CPU do worker | KEDA também, ou HPA com métrica externa | `charts/video-processor/` |
+| Escala do worker | **KEDA** pela profundidade da fila **(previsto — B4)** | a métrica certa para trabalho assíncrono é o backlog, não a CPU do worker. **O portão do B3 passou sem KEDA**, com `replicaCount: 1`: a escala é do B4, não deste bloco | KEDA também, ou HPA com métrica externa | `charts/video-processor/` |
 | HPA de memória | **não existe, em nenhum serviço** | a catraca do scale-down trava o worker escalado: memória não cai quando o trabalho acaba, e o pod nunca volta | mesma regra | `charts/video-api/templates/hpa.yaml` |
 | KEDA + HPA manual | **não convivem** no mesmo Deployment | por isso o chart do `video-processor` **deliberadamente não tem `hpa.yaml`** | mesma regra | `charts/video-processor/` |
 | Validação de manifesto na CI | **kubeconform** v0.8.0 | `kubectl apply --dry-run=client` **não valida sem cluster** — ele ainda contacta o API server para resolver os kinds | igual | `.github/workflows/ci.yml` |
 | TLS / entrada | `NodePort` + `/etc/hosts` **(previsto)** | certificado de verdade exige DNS que o notebook não tem | **ALB Ingress + ACM**, DNS no Route 53 | `charts/fiapx-web/` |
+| **O `apply` do EKS** | **não acontece** — decisão do dono em 2026-12-10 (G23) | todas as medições do lab cortam para o mesmo lado: control plane que **não é EC2 e por isso nunca para** · credencial que morre com a sessão · **IRSA impossível**, então o EKS usaria a mesma chave estática do local · orçamento só legível na UI. O `apply` compraria um *screenshot* ao preço de **perder o lab** | lá o `apply` é ordinário: control plane é custo operacional, não risco de desativação | **`ADR-004`** no `fiapx-services` |
 
 ---
 
@@ -172,7 +173,10 @@ expiração"* — falso. Refeito com margem grande, o `403` apareceu certinho.
   prometer throughput de produção.
 - **Não há alta disponibilidade do banco nem da fila.** Uma réplica de cada. Em produção isso é
   Multi-AZ; aqui é uma escolha consciente de orçamento de memória, não um descuido.
-- **O EKS é bônus descartável**, com portão duro, e **não é o ambiente avaliado**. O control plane
-  cobra ~US$ 2,40/dia **mesmo parado**, então a regra é `apply` e `destroy` na mesma sessão.
+- **O EKS é bônus descartável**, **não é o ambiente avaliado**, e o **`apply` não acontece** (G23,
+  2026-12-10): o bônus é Terraform lido, o `ADR-004` e esta linha. As travas da G20 — ler o orçamento
+  na UI antes de aplicar, `apply` e `destroy` na mesma sessão, nada de EKS na janela das festas —
+  **continuam escritas para o caso de a decisão ser revista**, não porque haja ocasião de exercê-las.
+  ⚠️ **O Terraform ainda não foi escrito**, e o `ADR-004` declara isso em vez de omitir.
 - **Linhas marcadas `(previsto)` não existem ainda.** Estão no plano com bloco e data; não são
   implementação disfarçada de documentação.
