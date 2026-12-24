@@ -100,7 +100,7 @@ depende de disciplina aqui — ela é estrutural.
 | KEDA + HPA manual | **não convivem** no mesmo Deployment | por isso o chart do `video-processor` **deliberadamente não tem `hpa.yaml`** | mesma regra | `charts/video-processor/` |
 | Validação de manifesto na CI | **kubeconform** v0.8.0 | `kubectl apply --dry-run=client` **não valida sem cluster** — ele ainda contacta o API server para resolver os kinds | igual | `.github/workflows/ci.yml` |
 | TLS / entrada | `NodePort` + `/etc/hosts` **(previsto)** | certificado de verdade exige DNS que o notebook não tem | **ALB Ingress + ACM**, DNS no Route 53 | `charts/fiapx-web/` |
-| **O `apply` do EKS** | **não acontece** — decisão do dono em 2026-12-10 (G23) | todas as medições do lab cortam para o mesmo lado: control plane que **não é EC2 e por isso nunca para** · credencial que morre com a sessão · **IRSA impossível**, então o EKS usaria a mesma chave estática do local · orçamento só legível na UI. O `apply` compraria um *screenshot* ao preço de **perder o lab** | lá o `apply` é ordinário: control plane é custo operacional, não risco de desativação | **`ADR-004`** no `fiapx-services` |
+| **O `apply` do EKS** | **não acontece** — decisão do dono em 2026-12-10 (G23) | todas as medições do lab cortam para o mesmo lado: control plane que **não é EC2 e por isso nunca para** · credencial que morre com a sessão · **IRSA impossível**, então o EKS usaria a mesma chave estática do local · orçamento só legível na UI. O `apply` compraria um *screenshot* ao preço de **perder o lab** | lá o `apply` é ordinário: control plane é custo operacional, não risco de desativação | **`ADR-004`** no `fiapx-services` · `terraform/` |
 
 ---
 
@@ -177,6 +177,8 @@ expiração"* — falso. Refeito com margem grande, o `403` apareceu certinho.
   2026-12-10): o bônus é Terraform lido, o `ADR-004` e esta linha. As travas da G20 — ler o orçamento
   na UI antes de aplicar, `apply` e `destroy` na mesma sessão, nada de EKS na janela das festas —
   **continuam escritas para o caso de a decisão ser revista**, não porque haja ocasião de exercê-las.
-  ⚠️ **O Terraform ainda não foi escrito**, e o `ADR-004` declara isso em vez de omitir.
+  ⚠️ **Corrige o que esta linha dizia em 2026-12-22** (*"o Terraform ainda não foi escrito"*): ele
+  **foi escrito em 2026-12-24** e está em `terraform/`, com `fmt`, `init -backend=false` e `validate`
+  medidos e **lidos pela CI em todo PR**. Escrito continua não sendo aplicado.
 - **Linhas marcadas `(previsto)` não existem ainda.** Estão no plano com bloco e data; não são
   implementação disfarçada de documentação.

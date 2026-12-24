@@ -130,3 +130,13 @@ dele. Antes de subir o cluster local junto, feche o IDE e o navegador.
 
 A documentação de arquitetura, os ADRs e o mapa de requisitos vivem em
 [`fiapx-services`](https://github.com/CleytonOngaratto/fiapx-services), junto do código que eles descrevem.
+
+## EKS — o bônus, escrito e não aplicado
+
+[`terraform/`](terraform/) descreve o cluster EKS, o node group e os repositórios ECR. **Nada ali foi
+aplicado**, e essa é a decisão: o control plane do EKS não é EC2, então **não para no fim da sessão**
+do lab e cobra ~US$ 2,40/dia contra um orçamento de ~US$ 50.
+
+A CI lê esse diretório em todo PR — `fmt -check`, `init -backend=false` e `validate`. O
+`-backend=false` é o que mantém o passo honesto: sem backend não há state nem credencial, então a
+validação não tem como criar recurso. O porquê completo está em [`terraform/README.md`](terraform/README.md).
