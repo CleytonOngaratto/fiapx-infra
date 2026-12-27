@@ -129,7 +129,7 @@ a própria conexão e a tomada mostraria uma falha que o sistema não tem.
 Sem cluster. Grave junto com os slides.
 
 - **Testes e cobertura:** a aba *Actions* do `fiapx-services` com o job `build` verde, e o log em
-  `Tests run: 182` / `75` / `51` e `All coverage checks have been met`.
+  `Tests run: 188` / `76` / `51` e `All coverage checks have been met`.
 - **Proteção de branch:** a tela do ruleset `main-protection`, mostrando `enforcement: active` e
   **zero bypass actors**.
 - **Terraform:** o log do job `validate` do `fiapx-infra` em
