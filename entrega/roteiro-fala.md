@@ -40,7 +40,8 @@ arquitetura escolhida · o projeto funcionando*, mais as orientações do vídeo
 
 > A separação seguiu o que muda junto. O video-api fala com o usuário: autentica, assina a URL de
 > upload e lista o status. O video-processor faz o trabalho pesado. O notifier avisa quando dá
-> errado. Cada um tem o seu banco, e nenhum lê o banco do outro — só mensagem.
+> errado. Só a API tem banco; o worker e o notifier não guardam estado próprio — e nenhum
+> serviço lê o banco de outro, só mensagem.
 >
 > O upload não passa pela API. Ela assina uma URL temporária e o navegador envia o arquivo direto ao
 > storage, devolvendo só a chave. A API nunca segura megabytes de vídeo, e escalar a API deixa de
@@ -48,8 +49,9 @@ arquitetura escolhida · o projeto funcionando*, mais as orientações do vídeo
 >
 > O que liga os serviços é o RabbitMQ, e é aí que mora a garantia de não perder requisição. Quem
 > publica grava a mensagem na mesma transação do dado, então não existe o caso de o banco mudar e o
-> aviso sumir. Quem consome confirma só depois de terminar, e reconhece mensagem repetida pelo
-> identificador. Mensagem que falha não é descartada: volta por um anel de reentrega com espera e,
+> aviso sumir. Quem consome confirma só depois de terminar: a API reconhece mensagem repetida
+> pelo identificador, e o worker é idempotente pela chave do zip, que é determinística.
+> Mensagem que falha não é descartada: volta por um anel de reentrega com espera e,
 > depois de algumas tentativas, vai para uma fila morta onde pode ser inspecionada — nunca apagada
 > em silêncio.
 >
@@ -64,8 +66,8 @@ arquitetura escolhida · o projeto funcionando*, mais as orientações do vídeo
 >
 > Agora o upload. Repare que a barra sobe falando com o storage, não com a API. Terminado o envio, o
 > vídeo aparece na lista como enfileirado, passa para processando e chega a concluído, com a
-> contagem de quadros e a data em que o zip expira. Essa data não é calculada por nós: vem do
-> próprio storage, no cabeçalho da resposta. E aqui está o zip, com os quadros extraídos.
+> contagem de quadros extraídos.
+> E aqui está o zip, com os quadros dentro.
 
 ### Bloco 4 — Escala sob pico · 4:30–6:00
 
@@ -94,11 +96,12 @@ arquitetura escolhida · o projeto funcionando*, mais as orientações do vídeo
 
 > Os requisitos técnicos. Persistência: Postgres com migrações versionadas. Testes: trezentos e
 > oito, nenhum ignorado, com portão de cobertura que reprova o build abaixo do mínimo — e os testes
-> de integração sobem Postgres, RabbitMQ e um servidor S3 em container, não mock.
+> de integração sobem Postgres e RabbitMQ de verdade em container, mais um servidor que fala a
+> API do S3.
 >
-> Cada push roda build, testes, cobertura e validação dos manifestos. Os três repositórios têm
-> proteção de branch sem exceção para ninguém, então check vermelho trava o merge, inclusive o meu. A
-> análise estática autentica por identidade federada, sem token guardado em lugar nenhum.
+> Cada push roda build, testes, cobertura, validação dos manifestos, e um portão que reprova o
+> build se o OpenAPI mudar sem ser regenerado. Os três repositórios têm proteção de branch sem
+> exceção para ninguém, então check vermelho trava o merge, inclusive o meu.
 >
 > E a nuvem: o Terraform do EKS está escrito e validado pela ferramenta dentro da própria CI, mas não
 > foi aplicado. Isso foi uma decisão, e ela está registrada com os números que a sustentam.
@@ -111,21 +114,28 @@ arquitetura escolhida · o projeto funcionando*, mais as orientações do vídeo
 
 ---
 
-## Contagem medida — 2026-12-24
+## Contagem medida — recontada em 2026-12-27
 
-**861 palavras faladas**, contra um portão de **≤ 950** e um alvo de 850–950. Medido com
-`awk '/^### Bloco/{on=1} on && /^> /{sub(/^> /,""); print}' roteiro-fala.md | wc -w`, que conta
-**apenas** as linhas de citação a partir do primeiro bloco — o aviso do topo fica de fora.
+⚠️ **Corrige a contagem de 2026-12-24, que dizia 861 palavras**, antes de cinco frases deste roteiro
+serem consertadas por afirmarem o que o código não sustenta (ver *"O que foi corrigido"*, abaixo).
+
+**859 palavras faladas**, contra um portão de **≤ 950** e um alvo de 850–950. O instrumento
+declarado devolve **867**:
+`awk '/^### Bloco/{on=1} on && /^> /{sub(/^> /,""); print}' roteiro-fala.md | wc -w`, que conta **apenas** as
+linhas de citação a partir do primeiro bloco. ⚠️ **Os dois números são medidos e a diferença é
+real:** `wc -w` conta como palavra os **8 travessões isolados** (` — `) do texto, que ninguém
+fala. Para portão use 867 (o instrumento é reprodutível); para ritmo de locução use **859**, que
+é o que a boca pronuncia. A tabela abaixo é do instrumento.
 
 | Bloco | Palavras | Tempo | Ritmo exigido |
 |---|---|---|---|
 | 0. Abertura | 70 | 0:30 | **140 p/min** |
 | 1. O problema | 76 | 0:45 | 101 p/min |
-| 2. Arquitetura | 211 | 1:45 | 121 p/min |
-| 3. Fluxo feliz | 111 | 1:30 | 74 p/min |
+| 2. Arquitetura | 233 | 1:45 | 133 p/min |
+| 3. Fluxo feliz | 89 | 1:30 | 59 p/min |
 | 4. Escala sob pico | 95 | 1:30 | 63 p/min |
 | 5. Falha e recuperação | 127 | 1:30 | 85 p/min |
-| 6. Qualidade, CI/CD e nuvem | 120 | 1:15 | 96 p/min |
+| 6. Qualidade, CI/CD e nuvem | 126 | 1:15 | 101 p/min |
 | 7. Fechamento | 51 | 0:30 | 102 p/min |
 
 Leitura em voz alta fica entre 140 e 150 palavras por minuto. **O bloco 0 é o único sem folga** — a
@@ -134,6 +144,25 @@ usuários subissem ao mesmo tempo, um esperava"*, que o bloco 1 recupera em segu
 
 Os blocos 3 e 4 são de propósito os mais silenciosos: é onde a tela tem de ser vista, não narrada.
 
-⚠️ **O texto do bloco 4 pressupõe o B4 entregue** (KEDA ou HPA, Prometheus/Grafana). Se a escala não
-existir na data da gravação, use a variante registrada no `roteiro-tela.md` — ela troca *"os pods
-sobem"* por uma afirmação que o sistema de hoje sustenta, sem prometer o que não há.
+⚠️ **O texto do bloco 4 pressupõe o B4 entregue** (KEDA ou HPA do worker). Se a escala não existir na
+data da gravação, use a variante registrada no `roteiro-tela.md`.
+
+⚠️ **O bloco 6 também depende do B4, e NÃO tem variante pronta.** Ele é narrado sobre a cena 5,
+que é a tomada do Grafana — e Prometheus, Grafana e kube-state-metrics **não existem** no
+`fiapx-infra` hoje (medido em 2026-12-27: nenhum chart, nenhum manifesto, nenhum dashboard). Se
+o B4 não entregar observabilidade, **a cena 5 não se grava** e o bloco 6 vira narração sobre a
+tela da CI no GitHub, que prova a mesma frase (build, testes, cobertura, manifestos) sem
+prometer painel que não há.
+
+## O que foi corrigido em 2026-12-27, e por quê
+
+Cinco frases afirmavam o que o código não sustenta. Registradas aqui em vez de apagadas, porque o
+roteiro é entregável e a banca merece saber que ele foi conferido contra a fonte.
+
+| Dizia | Por que era falso | Diz agora |
+|---|---|---|
+| *"Cada um tem o seu banco"* | só o `video-api` tem `quarkus.datasource`; worker e notifier têm **zero** `@Entity` | *"Só a API tem banco; o worker e o notifier não guardam estado próprio"* |
+| *"Quem consome … reconhece mensagem repetida pelo identificador"* | só o `video-api` tem inbox; o worker é idempotente pela **chave do zip** e o notifier **não tem dedup** | a frase passou a nomear os dois mecanismos e deixou de cobrir o notifier |
+| *"um servidor S3 em container, **não mock**"* | é `S3MockContainer`, da Adobe — literalmente um mock | *"Postgres e RabbitMQ de verdade em container, mais um servidor que fala a API do S3"* |
+| *"A análise estática autentica por identidade federada"* | **não existe passo de análise estática** em workflow nenhum — só dois comentários dizendo *"quando ele entrar"* | trocada pelo portão de OpenAPI, que existe e reprova o build |
+| *"e a data em que o zip expira"* | a SPA não declara nem renderiza `zipExpiresAt`, **e sob S3Mock o valor é `null`** por declaração do próprio `ObjectExpiration.java` | a frase saiu; sobrou a contagem de quadros, que a tela mostra |

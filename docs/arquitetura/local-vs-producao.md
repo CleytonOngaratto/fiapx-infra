@@ -57,16 +57,20 @@ escondendo nada no caminho principal.
 | TTL do token | **3600 s, explícito** | o default do SmallRye é **300 s**, medido no bytecode de `smallrye-jwt-build:4.6.4`, e atravessa no meio de uma tomada da demo: o 401 leria como "o app quebrou" | TTL curto (5–15 min) com *refresh token* | `video-api/src/main/resources/application.properties` |
 | Expiração e relógio | o `exp` é conferido **com tolerância de `mp.jwt.verify.clock.skew`, 60 s por default** | medir 401 por expiração com margem menor que esse skew dá verde mentindo — o teste usa 3600 s de folga | igual; e o skew passa a importar de verdade quando emissor e verificador são máquinas diferentes | `TestTokens.expiredBearerFor` |
 | Senha do usuário | **bcrypt** (`BcryptUtil` do Elytron), hash na tabela `app_user`, nunca a senha | o 401 de senha errada e o de usuário inexistente têm a **mesma** mensagem, de propósito: distinguir entrega enumeração de usuários | igual, com custo de bcrypt ajustado ao hardware e política de senha no IdP | `identity/adapter/gateway/BcryptPasswordHasher.java` |
-| E-mail do destinatário | **vem no próprio evento**, como claim `recipientEmail` do JWT, atravessando os três serviços | era dívida nomeada aqui até 2026-12-16: o `notifier` sintetizava `ownerId@dominio` e o `app_user` guardava um e-mail real que ninguém lia. **Fechou no PR #9** (`36af00b`). O endereço derivado **sobrevive como fallback declarado**, porque a fila é persistida e uma mensagem publicada antes do claim ainda chega sem o campo — perder a notificação do RF5 por isso seria pior | igual, ou um serviço de perfil — nunca o banco de outro serviço | `NotifyFailureInteractor.recipientOf` |
+| E-mail do destinatário | **vem no próprio evento**, o JWT carrega o claim `email`, a API o copia para o campo `recipientEmail` do evento, e ele atravessa os três serviços | era dívida nomeada aqui até 2026-12-16: o `notifier` sintetizava `ownerId@dominio` e o `app_user` guardava um e-mail real que ninguém lia. **Fechou no PR #9** (`36af00b`). O endereço derivado **sobrevive como fallback declarado**, porque a fila é persistida e uma mensagem publicada antes do claim ainda chega sem o campo — perder a notificação do RF5 por isso seria pior | igual, ou um serviço de perfil — nunca o banco de outro serviço | `SmallRyeTokenIssuer.java:22` · `NotifyFailureInteractor.recipientOf` |
 
 **Trade-off declarado, não escondido:** usar chave estática para o S3 é o que o lab permite, **não é o
 certo**. Em conta real isso vira IRSA. Curiosamente o `local-vs-producao` fica *mais* parecido por um
 motivo ruim — a limitação do lab, não uma decisão de arquitetura. Dizer isso é mais honesto do que
 exibir a semelhança como virtude.
 
-Vale o contraste com a CI, onde o caminho certo **foi** tomado: o SonarCloud autentica por
+Vale o contraste com a CI, onde o caminho certo **está escolhido e ligado na organização**: o
 `secretless analysis` (OIDC), com token efêmero de 30 min por run e **nada guardado em repo algum**.
 Mesma ideia — credencial curta e federada em vez de chave estática — disponível ali e negada aqui.
+⚠️ **Mas ainda NÃO é exercido: não existe passo de análise estática em workflow nenhum dos três
+repos** (medido 2026-12-27 — só dois comentários dizendo *"quando ele entrar"*). Até o B5 isto é
+configuração provada da organização, **não** credencial em uso na CI. A frase anterior dizia
+*"onde o caminho certo **foi** tomado"*, no passado, e isso afirmava mais do que há.
 
 ---
 
@@ -119,7 +123,7 @@ nginx da SPA passou a repassar `/api` para o Service da API:
 | Superfície | Quem libera | O que quebra se faltar | Onde está |
 |---|---|---|---|
 | **(1) Da API** — *só no dev local* | `quarkus.http.cors.*` na `video-api` | no dev a SPA roda noutra origem, e sem isso o `POST /videos` morre em `Failed to fetch` | `video-api/.../application.properties`; origens em `charts/video-api/values.yaml` |
-| **(2) Do bucket** — *sempre* | `put-bucket-cors` no S3 | o `PUT` assinado do navegador morre, e **o erro só aparece no console do navegador** | aplicado por script no spike 6; `.handoff/SPIKE6-RUNBOOK.md` |
+| **(2) Do bucket** — *sempre* | `put-bucket-cors` no S3 | o `PUT` assinado do navegador morre, e **o erro só aparece no console do navegador** | aplicado pelo `aws` CLI no spike 6 e **conferido** pelo `get-bucket-cors` do `.handoff/SPIKE6-RUNBOOK.md`; ⚠️ **script nenhum do repo aplica CORS** — medido 2026-12-27, `put-bucket-cors` só aparece em prosa |
 
 A superfície (2) **não tem como desaparecer**: o `PUT` assinado vai do navegador **direto ao storage**,
 que é precisamente o ponto do claim check (G5). Passar o upload por proxy mataria a arquitetura.
