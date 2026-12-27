@@ -65,7 +65,14 @@ cd fiapx-infra/scripts && ./b1-cluster-run.sh
 Variáveis que valem ajustar: `DRAIN_CLIPS` (padrão 10), `SPA_PORT` (8081), `S3_PORT` (9090),
 `DOCKER_WAIT` (360 s de espera pelo engine),
 `DRAIN_CLIPS=0` para pular a drenagem, e `LOAD_IMAGES` — a lista de imagens a recarregar no nó
-(padrão `fiapx/web:dev`; `LOAD_IMAGES=""` pula).
+(padrão: **as quatro imagens** — `fiapx/video-api:dev`, `fiapx/video-processor:dev`,
+`fiapx/notifier:dev` e `fiapx/web:dev`; `LOAD_IMAGES=""` pula). ⚠️ **Corrige o que esta linha
+dizia desde 2026-12-04** (*"padrão `fiapx/web:dev`"*, entrada em `d719855`): o padrão virou as
+quatro em 12-06, no commit `8300032`. ⚠️ **E a cobertura parcial foi a PRIMEIRA de três causas
+independentes do mesmo `405`, não "exatamente" a causa** — depois dela ainda foram precisos
+`fcfe5f7` (conferir o nó e o `imageID` do pod) e `58630cf` (carregar por `docker exec`, porque
+`minikube image load` é NO-OP aqui), mais o `rollout restart` que faltava. As outras duas estão
+documentadas adiante neste mesmo arquivo.
 
 **Por que `LOAD_IMAGES` existe, e por que o padrão são as QUATRO imagens:** o `pullPolicy` dos charts é
 `IfNotPresent`. Uma imagem reconstruída no host **não** chega ao nó sozinha, e o kubelet usa a velha
@@ -81,11 +88,16 @@ host: sha256:9cf324…   criada 2026-12-04T22:46:09
 nó  : sha256:ee4547…   criada 2026-11-28T14:59:50
 ```
 
+⚠️ **Quem prova a divergência aqui é a data, não o `sha256`.** Os digests aparecem só como
+identificação: host e nó gravam a MESMA imagem com config digest diferente (ver o fim deste
+arquivo), então comparar `.Id` acusaria divergência para sempre, inclusive depois de uma carga bem
+sucedida.
+
 O `GET /videos` entrou no código em 3 de dezembro, então a API deployada devolvia
 **`405 Method Not Allowed`** — e tudo o mais parecia bem: pods `Ready`, `/q/health` em `200`, nenhum
 erro em log nenhum. **Isso custou três rodadas** perseguindo túnel e versão de `kubectl`.
 
-A fase 3.5 agora **compara o digest host × nó antes de carregar** e diz qual divergiu, em vez de
+A fase 3.5 agora **compara o `.Created` host × nó antes de carregar** e diz qual divergiu, em vez de
 carregar as quatro às cegas — carregar sem comparar esconderia de novo qual estava velha.
 
 > Regra prática: antes de culpar rede, proxy ou versão de cliente, **compare host × nó**.

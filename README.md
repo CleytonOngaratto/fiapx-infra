@@ -1,7 +1,9 @@
 # fiapx-infra
 
 Plataforma do **FIAP X — Sistema de Processamento de Vídeos**: as dependências de runtime, o cluster
-local, a observabilidade e os scripts de criação de recursos.
+local e os scripts de criação de recursos. **Observabilidade (Prometheus, Grafana,
+kube-state-metrics) ainda NÃO existe aqui** — é B4, e esta linha afirmava o contrário até
+2026-12-27.
 
 Este repositório não contém código de aplicação. Os serviços vivem em
 [`fiapx-services`](https://github.com/CleytonOngaratto/fiapx-services) e o front em
@@ -16,7 +18,7 @@ vida*: aqui tudo é **aplicado**, não construído.
 |---|---|---|---|---|
 | **PostgreSQL** 17 | **`5433`** | estado autoritativo: usuários, vídeos, outbox, inbox | 256 MB | 29 MB |
 | **RabbitMQ** 4 + management | `5672` · UI `15672` | fila de processamento, retry e DLQ | 512 MB | 98 MB |
-| **Redis** 7 | `6379` | progresso do processamento (efêmero, *best-effort*) | 96 MB | 3 MB |
+| **Redis** 7 | `6379` | progresso do processamento (efêmero, *best-effort*) — ⚠️ **manifesto escrito, SEM produtor nem consumidor**: `framesDone`/`framesTotal` chegam nulos de propósito (medido 2026-12-27; é onda 3) | 96 MB | 3 MB |
 | **S3Mock** | `9090` | object storage compatível com S3: vídeos e zips | 384 MB | 186 MB |
 | **Mailpit** | SMTP `1025` · UI `8025` | caixa de entrada local para a notificação de falha | 64 MB | 7 MB |
 
@@ -70,9 +72,12 @@ nunca passam pela JVM. Medido no S3Mock em 2026-11-26:
 ⚠️ **E aqui está a lacuna de fidelidade, que é um risco real:** o S3Mock **não implementa
 `put-bucket-cors`** (devolve `BucketAlreadyOwnedByYou`, e `get-bucket-cors` volta vazio) e libera
 qualquer origem por padrão. **O S3 de verdade nega** sem uma regra de CORS no bucket. Ou seja: o
-ambiente local **não é capaz de pegar** um CORS mal configurado. Na AWS a regra é explícita, via
-`aws_s3_bucket_cors_configuration` no Terraform, com `ExposeHeaders: ["ETag"]` — sem o ETag exposto o
-navegador não consegue confirmar o upload.
+ambiente local **não é capaz de pegar** um CORS mal configurado. Numa conta real a regra é
+explícita, via `aws_s3_bucket_cors_configuration`, com `ExposeHeaders: ["ETag"]` — sem o ETag
+exposto o navegador não consegue confirmar o upload. ⚠️ **Corrige o que esta linha dizia desde
+2026-11-28** (*"via `aws_s3_bucket_cors_configuration` **no Terraform**"*): o `terraform/` deste
+repositório **não gerencia bucket nenhum** — só EKS, node group e ECR —, e o `terraform/README.md`
+declara essa escolha de propósito. O CORS do bucket do lab foi aplicado por `aws` na mão.
 
 ### S3Mock: os nomes das variáveis são `COM_ADOBE_TESTING_S3MOCK_STORE_*`
 

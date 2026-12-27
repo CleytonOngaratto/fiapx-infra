@@ -10,7 +10,10 @@ tomada.
 - **Feche o VS Code.** Medido: 1091 MB em 14 processos, e com ele aberto a física livre chegou a
   328 MB, o `kubectl` caiu duas vezes em TLS timeout e o S3Mock levou 320 s para inicializar contra
   2,9 s com o host folgado. Não é recomendação de higiene; é a diferença entre gravar e não gravar.
-- **Chrome com 3 abas**: SPA, UI do RabbitMQ, Grafana. Nada mais.
+- **Chrome com 2 abas**: SPA e UI do RabbitMQ. ⚠️ **A terceira aba, do Grafana, só existe se o B4
+  entregar observabilidade** — hoje não há Prometheus, Grafana nem kube-state-metrics no
+  `fiapx-infra` (medido 2026-12-27). Sem eles, **a cena 5 não se grava**; veja o aviso do bloco 6
+  no `roteiro-fala.md`.
 - **Medidor de memória rodando em janela própria**, fora do quadro. O script é `medir-memoria.ps1`, do
   cockpit do projeto — ele vive **fora destes repositórios**, junto do plano.
 - **Dock *Stats* do OBS visível para você**, fora do quadro da gravação.
@@ -57,7 +60,9 @@ Sem cluster, grave quando quiser.
 1. SPA na aba do Chrome. **Login** com o usuário da demo.
 2. **Upload de um clipe 480p de 20–30 s.** Abra o DevTools na aba *Network* **antes**: a narração diz
    que o PUT vai ao storage, e a prova é a linha do `PUT` apontando para a porta do S3, não para a API.
-3. Volte para a lista. `QUEUED` → `PROCESSING` → `COMPLETED`, com `frameCount` e `zipExpiresAt`.
+3. Volte para a lista. `QUEUED` → `PROCESSING` → `COMPLETED`, com `frameCount`. ⚠️ **Não espere
+   `zipExpiresAt` na tela:** a SPA não declara o campo, e sob S3Mock ele seria `null` de qualquer
+   forma — o `ObjectExpiration.java` declara isso. A fala do bloco 3 foi corrigida em 12-27.
 4. **Baixe o zip e abra**, mostrando os PNGs.
 
 ### Cena 2 — escala sob pico · bloco 4 · **depende do B4**
@@ -74,10 +79,22 @@ worker em réplica fixa e troque a fala do bloco 4 por:
 > Um vídeo não prova nada. O requisito pede mais de um ao mesmo tempo, e pede que um pico não perca
 > requisição. Então vão doze de uma vez. A fila enche, e nenhuma requisição é recusada: o pico vira
 > fila, e a fila vira trabalho, na velocidade que o worker der. É essa a razão de existir uma fila em
-> vez de mais instâncias da API — a escala horizontal do worker é configuração, não reescrita.
+> vez de mais instâncias da API — a escala horizontal do worker é configuração, não reescrita: o
+> chart sobe réplica sem que uma linha de código mude.
 
-Essa variante tem **76 palavras** contra 95 da original (medido), então **não estoura o portão** —
-sobra folga, inclusive.
+**Aritmética, refeita em 2026-12-27.** ⚠️ **Corrige o que esta linha dizia em 12-24** (*"76
+palavras … não estoura o portão — sobra folga"*): eu havia conferido só o **teto** de 950 e nunca
+o **piso** de 850. **Com os números daquele dia a troca dava 861 − 95 + 76 = 842**, oito abaixo do
+piso — não 848, como esta linha chegou a dizer na primeira tentativa de conserto: aquele 848
+misturava o total JÁ corrigido (867) com a variante AINDA velha (76), dois estados que nunca
+coexistiram. A variante foi alongada; os números medidos estão abaixo.
+
+A variante tem **87 palavras** contra 95 da original. Trocada, o roteiro fica em
+**867 − 95 + 87 = 859 palavras** pelo instrumento declarado, dentro do alvo 850–950 e do portão de
+≤ 950. ⚠️ **Em palavras faladas são 851**, porque 8 dos tokens são travessões isolados que `wc -w`
+conta e ninguém pronuncia (a variante tem 1 travessão, igual ao bloco 4 original, então a troca
+não muda esse 8). **851 passa o piso por UMA palavra** — se a variante for usada, não corte mais
+nada do roteiro sem recontar.
 
 ### Cena 3 — worker morto no meio · bloco 5
 
