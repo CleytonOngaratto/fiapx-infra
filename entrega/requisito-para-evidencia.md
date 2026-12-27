@@ -1,0 +1,58 @@
+# Requisito → evidência
+
+Para a banca: onde cada requisito do edital **mora no código** e **como se prova**, sem intermediário.
+
+O sistema são **três repositórios**, então todo caminho aqui é qualificado pelo repo
+(`fiapx-services/…`, `fiapx-web/…`, `fiapx-infra/…`). Quem for conferir precisa dos três.
+
+## Como ler a coluna *Estado*
+
+Esta é a parte que importa, e é o motivo deste arquivo existir separado do desenho de arquitetura:
+
+| Estado | Significa |
+|---|---|
+| **PROVADO** | existe teste automatizado ou portão de CI que **falha** se o requisito quebrar, e ele está citado pelo nome. |
+| **PARCIAL** | parte do requisito é PROVADO e parte não; a célula diz qual é qual. |
+| **IMPLEMENTADO** | o código existe e roda, mas nada o prova automaticamente — quebraria em silêncio. |
+| **ENTREGUE** | o requisito **é um artefato** (um documento, um vídeo). Ele existe e está citado. Não há instrumento porque não há comportamento a quebrar. |
+| **PREVISTO** | decidido e desenhado, **sem código**. Não finge estar pronto. |
+
+Nenhuma linha diz PROVADO sem nomear o instrumento que falha. *"Existe"* não é *"funciona"*;
+*"implementado"* não é *"provado"*; e **documento não é prova** — é por isso que **ENTREGUE** existe
+como estado separado, em vez de quatro linhas de artefato se disfarçarem de PROVADO.
+
+## Requisitos funcionais
+
+| Requisito | Estado | Onde | Instrumento que falha se quebrar |
+|---|---|---|---|
+| **RF1** — processar **mais de um vídeo ao mesmo tempo** | **IMPLEMENTADO** | `fiapx-services/charts/video-processor/` · `fiapx-services/video-processor/src/main/resources/application.properties` | **Nenhum, e é o vão mais honesto deste arquivo.** O desenho é *Competing Consumers*: a fila `video.submitted` é disputada por réplicas do worker, e o chart parametriza `replicas: {{ .Values.replicaCount }}`. ⚠️ O valor publicado é **`1`**, com `prefetch: 1` — a capacidade existe e **não está exercida**. Subir para 3 é um `--set`, sem código; o que falta é medir em cluster. |
+| **RF2** — **não perder requisição** em pico | **PROVADO** | `fiapx-services/video-api/src/main/java/br/com/fiap/fiapx/video/adapter/gateway/OutboxGateway.java` · `…/InboxGateway.java` · `…/infrastructure/messaging/MessagingTopology.java` | **`BrokerConnectionDropGateTest`** (`fiapx-services/video-processor/src/test/java/br/com/fiap/fiapx/processing/infrastructure/wiring/BrokerConnectionDropGateTest.java`) derruba a conexão do broker e exige que nada se perca — roda **em toda CI**, com RabbitMQ real. Somam-se **`ResultsRetryRingTest`**, **`RetryRingTest`** e **`NotificationsRetryRingTest`**, que exercem o anel e as DLQ. ⚠️ **A medição de cluster é outra coisa e está registrada, não reproduzível:** `fiapx-services/docs/arquitetura/adr/ADR-003-reentrega-e-idempotencia.md` §Evidências, 2026-12-20 — 20 vídeos, worker morto a `SIGKILL`, 20/20 em `COMPLETED` em 62 s, as três DLQ em zero. **O log bruto dessa sessão não está em repositório nenhum**: a banca lê a asserção, não o artefato. Quem prova sem depender daquela máquina é a CI. |
+| **RF3** — **usuário e senha** | **PROVADO** | `fiapx-services/video-api/src/main/java/br/com/fiap/fiapx/identity/` | **Autenticação:** `AuthResourceTest.a_wrong_password_is_401` e `an_unknown_username_is_401_with_the_same_body_as_a_wrong_password` (a mesma resposta para os dois casos é o que impede enumerar usuário), mais `AuthenticateUserInteractorTest.refuses_a_wrong_password` e `BcryptPasswordHasherTest`. **Autorização:** os 2 cenários BDD de `fiapx-services/video-api/src/test/resources/features/acesso-negado.feature`, que são o teste de **BOLA** — dono A não alcança recurso de dono B. ⚠️ Os cenários BDD **sozinhos não provariam o RF3**: eles passariam com a verificação de senha removida. Por isso os quatro testes de autenticação vêm primeiro aqui. |
+| **RF4** — **listar o status** dos vídeos do usuário | **PROVADO** | `fiapx-services/video-api/src/main/java/br/com/fiap/fiapx/video/adapter/controller/VideoResource.java` · `…/adapter/gateway/VideoRepositoryGateway.java` | O filtro é **na query**, não em memória: `select v from VideoJpaEntity v where v.ownerId = :owner order by v.createdAt desc`. Falham se quebrar: `ListVideosInteractorTest.returns_only_the_videos_of_the_asking_owner_newest_first`, `VideoResourceTest.lists_only_the_videos_of_the_asking_owner` e `VideoRepositoryGatewayTest`, este contra **Postgres real**. |
+| **RF5** — **notificar em caso de erro** | **IMPLEMENTADO** | `fiapx-services/notifier/` · `fiapx-services/notifier/src/main/java/br/com/fiap/fiapx/notification/adapter/gateway/MailerSenderGateway.java` | O worker publica `video.failed` com `errorCode`, `attempts` e `recipientEmail`; o `notifier` consome e envia. O endereço vem do claim `email` do JWT, copiado para o evento — nenhum serviço lê o banco de outro. ⚠️ **Nenhum byte de SMTP é exercido pela suíte:** `MailerSenderGatewayTest` usa `mock(Mailer.class)` (Mockito, sobre a interface) e `NotifierWiringTest` usa o `MockMailbox` do Quarkus, que intercepta **antes** do SMTP. Não há GreenMail nem servidor de teste. ⚠️ E o `notifier` **não tem deduplicação**: reentrega gera e-mail repetido. |
+
+## Requisitos técnicos
+
+| Requisito | Estado | Onde | Instrumento que falha se quebrar |
+|---|---|---|---|
+| **RT1** — **persistir os dados** | **PROVADO** | `fiapx-services/video-api/src/main/resources/db/migration/` · `fiapx-infra/k8s/postgres.yaml` | **5 migrações Flyway versionadas** (`V1`–`V5`), aplicadas por `quarkus.flyway.migrate-at-start` — nunca `psql` na mão. O instrumento é o `PlatformResource` dos testes de integração, que sobe **`postgres:17-alpine` de verdade**: migração quebrada reprova o build. ⚠️ **Só o `video-api` tem banco** — worker e notifier não têm `@Entity` nem dependência JDBC. É decisão de desenho, não omissão. |
+| **RT2** — **arquitetura escalável** | **PARCIAL** | `fiapx-services/charts/` · `fiapx-web/charts/fiapx-web/` | **PROVADO:** probes `httpGet` de liveness **e** readiness nos **quatro** deployments (`/q/health/live` e `/q/health/ready` nos três Java; `/healthz` na SPA) — o chart não sobe se o endpoint sumir, e `helm lint` + `kubeconform -strict` reprovam o manifesto na CI. **IMPLEMENTADO:** serviços *stateless* (o worker só usa `emptyDir`, descartado num `finally`) · **upload assinado direto ao storage**, então os bytes do vídeo nunca passam pela API (o `VideoResource` não tem multipart, nem `InputStream`, nem `byte[]`) · HPA no `video-api`, com piso de **2 réplicas**. ⚠️ **O piso vem de `autoscaling.minReplicas`, não de `replicaCount`:** o template suprime `replicas` quando o HPA está ligado (`{{- if not .Values.autoscaling.enabled }}`), então mexer em `replicaCount` ali **não faz nada**. **PREVISTO (B4):** KEDA. E **não há PDB em chart nenhum**. |
+| **RT3** — **GitHub** | **PROVADO** | os 3 repositórios | Cada um com *ruleset* `main-protection`, `enforcement: active` e **zero `bypass_actors`** — check vermelho trava o merge, inclusive o do dono. Contextos obrigatórios, lidos na API em **2026-12-27**: `build` **e** `charts` (`fiapx-services`) · `validate` **e** `chart` (`fiapx-web`) · `validate` (`fiapx-infra`). O instrumento é o próprio GitHub: sem os contextos verdes o botão de merge não existe. |
+| **RT4** — **testes** | **PROVADO** | `fiapx-services/*/src/test/` · `fiapx-services/coverage/` | **308 testes, zero ignorados** — 182 · 75 · 51, lidos do relatório do surefire da **execução `51613437131` da CI na `main`, 2026-12-24**, não de contagem de anotação. Somam: **29 regras de ArchUnit** (13 · 8 · 8) e o **portão de cobertura** `LINE COVEREDRATIO ≥ 0.80` por módulo, que **reprova o build** · **BDD** em Gherkin · **Testcontainers** com Postgres e RabbitMQ reais. ⚠️ Três ressalvas: **das 29 regras, 26 são de camada** — as outras 3 são meta-regras que só conferem a contagem de regras; o escopo do JaCoCo é **`BUNDLE`**, a média do módulo, então **uma classe em 0% se esconde** enquanto o módulo passa de 80%; e o storage nos testes é **`S3MockContainer`**, um mock que fala a API do S3, não um S3 real. |
+| **RT5** — **CI/CD** | **PARCIAL** | `fiapx-services/.github/workflows/ci.yml` · `fiapx-web/.github/workflows/ci.yml` · `fiapx-infra/.github/workflows/ci.yml` | **PROVADO (CI):** no `fiapx-services`, `./mvnw clean verify` com testes e os três portões de cobertura, mais um **portão de OpenAPI** (`git diff --exit-code` nos arquivos gerados) que reprova o build se o contrato publicado divergir do código; nos três repos, `kubeconform -strict` — sobre os charts no `fiapx-services` e no `fiapx-web`, sobre `fiapx-infra/k8s/`. ⚠️ **A CI do `fiapx-infra` não roda build, teste nem cobertura** (não há código de aplicação ali): ela roda `bash -n`, `docker compose config`, `kubeconform` e `terraform validate`. **PREVISTO (B4): não existe CD** — nenhum workflow publica imagem no GHCR nem implanta, e nenhum script de repo nenhum **constrói** as imagens. |
+| **"script de criação do banco de dados ou de outros recursos utilizados"** | **PROVADO** | `fiapx-services/video-api/src/main/resources/db/migration/` · `fiapx-infra/k8s/` · `fiapx-infra/scripts/` · `fiapx-services/charts/` · `fiapx-web/charts/fiapx-web/` | Quatro conjuntos, cada um com instrumento próprio: as **5 migrações Flyway** reprovam o build se quebrarem (ver RT1) · os **manifestos das dependências** passam por `kubeconform -strict -summary` sobre `fiapx-infra/k8s/` na CI do `fiapx-infra` · os **charts** por `helm lint` + `helm template \| kubeconform -strict` nas CIs do `fiapx-services` e do `fiapx-web` · os **scripts de bootstrap** por `bash -n`. |
+| **Defesa do ambiente local** | **ENTREGUE** | `fiapx-infra/docs/arquitetura/local-vs-producao.md` | Linha a linha, o que é aceitável localmente e o que mudaria numa conta AWS real, com as diferenças **medidas** no lab em 2026-11-30, 12-03, 12-04 e 12-05 — e as lacunas de fidelidade declaradas em vez de escondidas. É documento: não há instrumento, e por isso não diz PROVADO. |
+| **Desenho de arquitetura** | **ENTREGUE** | `fiapx-services/docs/arquitetura/` | Visão geral com **2 diagramas Mermaid**, catálogo de mensagens e **4 ADRs**. É documento: apagá-lo não reprovaria build nenhum. |
+| **Mensageria** | **PROVADO** | `fiapx-services/docs/arquitetura/catalogo-de-mensagens.md` | **Nove filas** — três fluxos (`video.submitted`, `video.results`, `video.failed.notifications`), cada um com trabalho + retry + DLQ —, exchanges diretas, `confirmSelect` na publicação (`EventPublisher`) e ack manual no consumo. Falham se quebrar: os três `*RetryRingTest`, contra **RabbitMQ real**, que publicam, deixam o TTL vencer e conferem onde a mensagem caiu. |
+| **Vídeo ≤ 10 min** | **PREVISTO** | `fiapx-infra/entrega/roteiro-fala.md` · `fiapx-infra/entrega/roteiro-tela.md` | Roteiros escritos, com as palavras **medidas**: 867 pelo instrumento declarado no próprio arquivo, **859 faladas** (o `wc -w` conta 8 travessões isolados), contra teto de 950. ⚠️ **A duração NÃO foi medida:** o roteiro **mira** 9:15 e a primeira leitura cronometrada é que dirá se fecha. **As tomadas são do B6.** |
+
+## O que esta tabela não esconde
+
+Quatro coisas estão **declaradas como ausentes**, e é melhor a banca ler aqui do que descobrir:
+
+1. **O RF1 não está exercido.** A capacidade existe no chart; o valor publicado é 1 réplica.
+2. **Não existe CD.** A CI é completa; nada implanta, e nada constrói imagem.
+3. **Não existe stack de observabilidade.** Os três serviços **expõem** `/q/metrics` — cada um traz
+   `quarkus-micrometer-registry-prometheus` —, mas **não há servidor Prometheus, nem Grafana, nem
+   kube-state-metrics, nem dashboard**, em repositório nenhum. É B4.
+4. **O `notifier` não deduplica**, e nenhum teste exercita SMTP de verdade.
