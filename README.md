@@ -146,9 +146,34 @@ A CI lê esse diretório em todo PR — `fmt -check`, `init -backend=false` e `v
 `-backend=false` é o que mantém o passo honesto: sem backend não há state nem credencial, então a
 validação não tem como criar recurso. O porquê completo está em [`terraform/README.md`](terraform/README.md).
 
+## Scripts de criação do banco e dos outros recursos
+
+O edital pede, nos entregáveis, *"script de criação do banco de dados **ou de outros recursos
+utilizados**"*. São quatro conjuntos. **Cada um é script, não passo de tela** — não há `psql`,
+não há `kubectl` digitado à mão, não há chave gerada a dedo. ⚠️ **Mas o caminho completo até a
+demo não é todo automático**, e vale dizer o que falta: **nenhum script de repositório nenhum
+constrói as quatro imagens** (o runner só carrega as que já existem no host, e falha se não
+existirem), os clipes da demo precisam estar em `clips/` antes, e o runbook abre com um
+pré-requisito humano — *fechar o editor* — que nenhuma automação resolve.
+
+| O quê | Onde | Executado por |
+|---|---|---|
+| **Banco** — 5 migrações versionadas (`V1`–`V5`) | `fiapx-services/video-api/src/main/resources/db/migration/` | **Flyway, na subida do `video-api`** — não há `psql` na mão |
+| **Dependências de runtime** — Postgres, RabbitMQ, S3Mock, Mailpit, Redis | [`k8s/`](k8s/) | `kubectl apply`, pelo [`scripts/b1-cluster-run.sh`](scripts/b1-cluster-run.sh) |
+| **Cluster local** — minikube, os segredos da plataforma e o par RSA do JWT | [`scripts/`](scripts/) | o mesmo runner, da fase 0 à 3.5. ⚠️ Não cria *namespace*: tudo vai para `default` (`NS="${NS:-default}"`), e nenhum addon do minikube é habilitado |
+| **Serviços** — os 4 charts Helm | `fiapx-services/charts/` e `fiapx-web/charts/` | `helm upgrade --install --wait --timeout 10m`, pelo mesmo runner — **sem `--atomic` de propósito na instalação**, porque ele faria rollback e apagaria a evidência de por que falhou; o rollback tem teste próprio na fase 7 |
+
+As migrações **nunca** são editadas depois de aplicadas: correção entra como `V+1`.
+
 ## Entrega — roteiros do vídeo
+
+⚠️ **Comece por [`entrega/requisito-para-evidencia.md`](entrega/requisito-para-evidencia.md)**: a tabela
+de **requisito do edital → onde mora no código → como se prova**, com o estado de cada um
+(**PROVADO** / **IMPLEMENTADO** / **PREVISTO**) e as quatro ausências declaradas em vez de
+escondidas.
 
 [`entrega/`](entrega/) tem os dois roteiros do vídeo de apresentação:
 [`roteiro-fala.md`](entrega/roteiro-fala.md), com a narração e a **contagem de palavras medida**
-(861, contra um portão de ≤ 950), e [`roteiro-tela.md`](entrega/roteiro-tela.md), com o que aparece
+(**867 palavras pelo instrumento declarado, 859 faladas**, contra um portão de ≤ 950), e
+[`roteiro-tela.md`](entrega/roteiro-tela.md), com o que
 em cada tomada, o custo de memória por cena e a escada de recuo se o gravador começar a perder quadro.
