@@ -149,7 +149,7 @@ validação não tem como criar recurso. O porquê completo está em [`terraform
 ## Scripts de criação do banco e dos outros recursos
 
 O edital pede, nos entregáveis, *"script de criação do banco de dados **ou de outros recursos
-utilizados**"*. São quatro conjuntos. **Cada um é script, não passo de tela** — não há `psql`,
+utilizados**"*. São **cinco** conjuntos. **Cada um é script, não passo de tela** — não há `psql`,
 não há `kubectl` digitado à mão, não há chave gerada a dedo. ⚠️ **Mas o caminho completo até a
 demo não é todo automático**, e vale dizer o que falta: **nenhum script de repositório nenhum
 constrói as quatro imagens** (o runner só carrega as que já existem no host, e falha se não
@@ -162,6 +162,7 @@ pré-requisito humano — *fechar o editor* — que nenhuma automação resolve.
 | **Dependências de runtime** — Postgres, RabbitMQ, S3Mock, Mailpit, Redis | [`k8s/`](k8s/) | `kubectl apply`, pelo [`scripts/b1-cluster-run.sh`](scripts/b1-cluster-run.sh) |
 | **Cluster local** — minikube, os segredos da plataforma e o par RSA do JWT | [`scripts/`](scripts/) | o mesmo runner, da fase 0 à 3.5. ⚠️ Não cria *namespace*: tudo vai para `default` (`NS="${NS:-default}"`), e nenhum addon do minikube é habilitado |
 | **Serviços** — os 4 charts Helm | `fiapx-services/charts/` e `fiapx-web/charts/` | `helm upgrade --install --wait --timeout 10m`, pelo mesmo runner — **sem `--atomic` de propósito na instalação**, porque ele faria rollback e apagaria a evidência de por que falhou; o rollback tem teste próprio na fase 7 |
+| **Retenção do storage** — ciclo de vida de `fiapx-videos` e `fiapx-zips` | [`scripts/apply-bucket-lifecycle.sh`](scripts/apply-bucket-lifecycle.sh) | o mesmo runner, dentro da seção *"6. Drenagem do acervo"*, depois do Helm. ⚠️ O S3Mock **aceita e relê** a regra e **não a aplica** — aqui ela é configuração, nunca efeito; só o S3 real anota a expiração |
 
 As migrações **nunca** são editadas depois de aplicadas: correção entra como `V+1`.
 
@@ -169,11 +170,11 @@ As migrações **nunca** são editadas depois de aplicadas: correção entra com
 
 ⚠️ **Comece por [`entrega/requisito-para-evidencia.md`](entrega/requisito-para-evidencia.md)**: a tabela
 de **requisito do edital → onde mora no código → como se prova**, com o estado de cada um
-(**PROVADO** / **IMPLEMENTADO** / **PREVISTO**) e as quatro ausências declaradas em vez de
+(**PROVADO** / **PARCIAL** / **IMPLEMENTADO** / **ENTREGUE** / **PREVISTO**) e as cinco ausências declaradas em vez de
 escondidas.
 
 [`entrega/`](entrega/) tem os dois roteiros do vídeo de apresentação:
 [`roteiro-fala.md`](entrega/roteiro-fala.md), com a narração e a **contagem de palavras medida**
 (**867 palavras pelo instrumento declarado, 859 faladas**, contra um portão de ≤ 950), e
-[`roteiro-tela.md`](entrega/roteiro-tela.md), com o que
+[`roteiro-tela.md`](entrega/roteiro-tela.md), com o que **aparece**
 em cada tomada, o custo de memória por cena e a escada de recuo se o gravador começar a perder quadro.

@@ -95,7 +95,7 @@ arquitetura escolhida · o projeto funcionando*, mais as orientações do vídeo
 ### Bloco 6 — Qualidade, CI/CD e nuvem · 7:30–8:45
 
 > Os requisitos técnicos. Persistência: Postgres com migrações versionadas. Testes: trezentos e
-> oito, nenhum ignorado, com portão de cobertura que reprova o build abaixo do mínimo — e os testes
+> quinze, nenhum ignorado, com portão de cobertura que reprova o build abaixo do mínimo — e os testes
 > de integração sobem Postgres e RabbitMQ de verdade em container, mais um servidor que fala a
 > API do S3.
 >
