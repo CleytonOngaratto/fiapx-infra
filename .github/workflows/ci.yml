@@ -45,7 +45,7 @@ jobs:
           tar -xzf /tmp/kubeconform.tar.gz -C /tmp kubeconform
           /tmp/kubeconform -strict -summary k8s/
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: 1.15.4
           terraform_wrapper: false
@@ -60,3 +60,21 @@ jobs:
         run: |
           terraform -chdir=terraform init -backend=false -input=false
           terraform -chdir=terraform validate
+
+  sonar:
+    name: sonar
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Clone raso estraga o blame, e sem blame o Sonar não sabe o que é código novo.
+          fetch-depth: 0
+
+      # O token que esta action exporta em SONAR_TOKEN é efêmero, 30 min: por isso ela
+      # fica imediatamente antes da análise, e não no começo do job.
+      - uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2.0
+
+      - uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
